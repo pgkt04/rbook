@@ -24,10 +24,10 @@ cargo install --git https://github.com/pgkt04/rbook
 rbook
 rbook ~/notes
 rbook ~/notes index.md
-rbook --plain ~/notes
+rbook tui ~/notes
 ```
 
-Run `rbook` to open the current folder, or `rbook DIR [NOTE]` to open a folder, starting at `NOTE` if you pass one. It opens an interactive terminal interface in any terminal. In a TSP terminal, it opens the native view instead; pass `--plain` to force the terminal interface there.
+Run `rbook` to open the current folder, or `rbook DIR [NOTE]` to open a folder, starting at `NOTE` if you pass one. It opens an interactive terminal interface in any terminal. In a TSP terminal, it opens the native view instead; run `rbook tui` to get the terminal interface there.
 
 Keys in the terminal interface:
 

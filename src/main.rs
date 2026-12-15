@@ -23,11 +23,12 @@ use crate::app::{App, Effect, Msg};
 use crate::search::TextIndex;
 use crate::vault::Vault;
 
-const USAGE: &str = "usage: rbook [--plain] [DIR] [NOTE]
+const USAGE: &str = "usage: rbook [DIR] [NOTE]
+       rbook tui [DIR] [NOTE]
        rbook update
-  --plain  use the built-in terminal interface, even in a TSP terminal
+  tui      open the terminal interface, even in a TSP terminal
   update   replace this binary with the latest release
-           (to open a folder named update: rbook ./update)
+To open a folder named tui or update: rbook ./tui, rbook ./update
 rbook opens DIR (default: the current folder) to read, at NOTE when given:
 a native view in a TSP terminal, its own terminal interface anywhere else.
 When its input or output is not a terminal it prints the note paths, or
@@ -55,12 +56,12 @@ enum Args {
     Run {
         dir: Option<PathBuf>,
         note: Option<PathBuf>,
-        plain: bool,
+        tui: bool,
     },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let (dir, note, plain) = match parse_args(env::args_os().skip(1)) {
+    let (dir, note, tui) = match parse_args(env::args_os().skip(1)) {
         Ok(Args::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -70,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Ok(Args::Update) => self_update(),
-        Ok(Args::Run { dir, note, plain }) => (dir, note, plain),
+        Ok(Args::Run { dir, note, tui }) => (dir, note, tui),
         Err(err) => usage_error(&err),
     };
     let newer = update::notice();
@@ -104,7 +105,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
-    match mode(plain, connect, stdin_tty, stdout_tty)? {
+    match mode(tui, connect, stdin_tty, stdout_tty)? {
         Mode::Native(session) => {
             let app = start(vault, newer, note);
             let waker = session.waker();
@@ -128,12 +129,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn mode<S, E>(
-    plain: bool,
+    tui: bool,
     connect: impl FnOnce() -> Result<Option<S>, E>,
     stdin_tty: bool,
     stdout_tty: bool,
 ) -> Result<Mode<S>, E> {
-    let session = if plain { None } else { connect()? };
+    let session = if tui { None } else { connect()? };
     Ok(match session {
         Some(session) => Mode::Native(session),
         None if stdin_tty && stdout_tty => Mode::Tui,
@@ -190,23 +191,19 @@ fn self_update() -> ! {
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut positional = Vec::new();
-    let mut plain = false;
     for arg in args {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(Args::Help),
             Some("-V" | "--version") => return Ok(Args::Version),
-            Some("--plain") => plain = true,
             Some(text) if text.len() > 1 && text.starts_with('-') => {
                 return Err(format!("unknown option {text}"));
             }
             _ => positional.push(PathBuf::from(arg)),
         }
     }
-    if positional
-        .first()
-        .is_some_and(|first| first.as_os_str() == "update")
-    {
-        if plain || positional.len() > 1 {
+    let command = positional.first().and_then(|first| first.to_str());
+    if command == Some("update") {
+        if positional.len() > 1 {
             return Err(
                 "update takes no arguments (to open a folder named update: rbook ./update)"
                     .to_string(),
@@ -214,15 +211,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
         }
         return Ok(Args::Update);
     }
-    if positional.len() > 2 {
+    let tui = command == Some("tui");
+    let mut positional = positional.into_iter().skip(usize::from(tui));
+    let (dir, note) = (positional.next(), positional.next());
+    if positional.next().is_some() {
         return Err("too many arguments".to_string());
     }
-    let mut positional = positional.into_iter();
-    Ok(Args::Run {
-        dir: positional.next(),
-        note: positional.next(),
-        plain,
-    })
+    Ok(Args::Run { dir, note, tui })
 }
 
 fn locate(
@@ -436,12 +431,12 @@ mod tests {
     #[test]
     fn a_folder_named_update_opens_by_path() {
         for spelled in ["./update", "update/"] {
-            let Ok(Args::Run { dir, note, plain }) = parse(&[spelled]) else {
+            let Ok(Args::Run { dir, note, tui }) = parse(&[spelled]) else {
                 panic!("{spelled} should open a folder");
             };
             assert_eq!(dir, Some(PathBuf::from(spelled)));
             assert_eq!(note, None);
-            assert!(!plain);
+            assert!(!tui);
         }
         assert!(matches!(
             parse(&["notes", "update"]),
@@ -449,9 +444,45 @@ mod tests {
         ));
     }
 
-    fn picked(plain: bool, host: bool, stdin_tty: bool, stdout_tty: bool) -> &'static str {
+    #[test]
+    fn tui_is_a_command_that_takes_dir_and_note() {
+        let Ok(Args::Run { dir, note, tui }) = parse(&["tui", "notes", "a.md"]) else {
+            panic!("tui notes a.md should open the TUI");
+        };
+        assert!(tui);
+        assert_eq!(dir, Some(PathBuf::from("notes")));
+        assert_eq!(note, Some(PathBuf::from("a.md")));
+        assert!(matches!(
+            parse(&["tui"]),
+            Ok(Args::Run {
+                dir: None,
+                note: None,
+                tui: true
+            })
+        ));
+        assert!(parse(&["tui", "notes", "a.md", "b.md"]).is_err());
+    }
+
+    #[test]
+    fn a_folder_named_tui_opens_by_path() {
+        let Ok(Args::Run { dir, tui, .. }) = parse(&["./tui"]) else {
+            panic!("./tui should open a folder");
+        };
+        assert!(!tui);
+        assert_eq!(dir, Some(PathBuf::from("./tui")));
+        assert!(matches!(
+            parse(&["notes", "tui"]),
+            Ok(Args::Run {
+                note: Some(_),
+                tui: false,
+                ..
+            })
+        ));
+    }
+
+    fn picked(tui: bool, host: bool, stdin_tty: bool, stdout_tty: bool) -> &'static str {
         let connect = || Ok::<_, ()>(host.then_some(()));
-        match mode(plain, connect, stdin_tty, stdout_tty) {
+        match mode(tui, connect, stdin_tty, stdout_tty) {
             Ok(Mode::Native(())) => "native",
             Ok(Mode::Tui) => "tui",
             Ok(Mode::Print) => "print",
@@ -460,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tsp_host_gets_the_native_view_unless_plain() {
+    fn a_tsp_host_gets_the_native_view_unless_tui() {
         assert_eq!(picked(false, true, true, true), "native");
         assert_eq!(picked(true, true, true, true), "tui");
     }
@@ -473,15 +504,15 @@ mod tests {
 
     #[test]
     fn a_pipe_on_either_side_prints() {
-        for plain in [false, true] {
-            assert_eq!(picked(plain, false, true, false), "print");
-            assert_eq!(picked(plain, false, false, true), "print");
-            assert_eq!(picked(plain, false, false, false), "print");
+        for tui in [false, true] {
+            assert_eq!(picked(tui, false, true, false), "print");
+            assert_eq!(picked(tui, false, false, true), "print");
+            assert_eq!(picked(tui, false, false, false), "print");
         }
     }
 
     #[test]
-    fn plain_never_asks_the_host_and_a_failed_handshake_is_an_error() {
+    fn tui_never_asks_the_host_and_a_failed_handshake_is_an_error() {
         let refused = || Err::<Option<()>, _>("refused");
         assert!(matches!(mode(true, refused, true, true), Ok(Mode::Tui)));
         assert!(matches!(mode(false, refused, true, true), Err("refused")));
@@ -490,6 +521,5 @@ mod tests {
     #[test]
     fn update_rejects_extra_arguments() {
         assert!(parse(&["update", "note.md"]).is_err());
-        assert!(parse(&["--plain", "update"]).is_err());
     }
 }
