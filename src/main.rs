@@ -14,11 +14,13 @@ use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
+use std::thread;
 
 use tern_sdk::wire::{RevealAt, feature};
 use tern_sdk::{Capabilities, Event, Font, Input, Options, Session, Surface, SurfaceOptions};
 
 use crate::app::{App, Effect, Msg};
+use crate::search::TextIndex;
 use crate::vault::Vault;
 
 const USAGE: &str = "usage: rbook [--plain] [DIR] [NOTE]
@@ -103,11 +105,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
     match mode(plain, connect, stdin_tty, stdout_tty)? {
-        Mode::Native(session) => serve(session, start(vault, newer, note)),
-        Mode::Tui => match tui::run(start(vault, newer, note)) {
-            Err(err) if !gone(&err) => Err(err.into()),
-            _ => Ok(()),
-        },
+        Mode::Native(session) => {
+            let app = start(vault, newer, note);
+            let waker = session.waker();
+            build_index(&app, move || {
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+            serve(session, app)
+        }
+        Mode::Tui => {
+            let app = start(vault, newer, note);
+            build_index(&app, || {});
+            match tui::run(app) {
+                Err(err) if !gone(&err) => Err(err.into()),
+                _ => Ok(()),
+            }
+        }
         Mode::Print => print(&vault, note.as_deref(), newer),
     }
 }
@@ -133,6 +148,15 @@ fn start(vault: Vault, newer: Option<String>, note: Option<String>) -> App {
         app.update(Msg::OpenNote(path));
     }
     app
+}
+
+fn build_index(app: &App, ready: impl FnOnce() + Send + 'static) {
+    let vault = app.vault.clone();
+    let index = app.index.clone();
+    thread::spawn(move || {
+        index.set(TextIndex::build(&vault));
+        ready();
+    });
 }
 
 fn print(vault: &Vault, note: Option<&str>, newer: Option<String>) -> Result<(), Box<dyn Error>> {
@@ -288,28 +312,27 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
     let mut reopens = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let Some(input) = session.next(None)? else {
-            return Ok(Stop::Quit);
-        };
-        let effect = match input {
-            Input::Msg(msg, _) => {
+        let effect = match session.next(None)? {
+            None if app.text_search() => Effect::Redraw,
+            None => Effect::Nothing,
+            Some(Input::Msg(msg, _)) => {
                 reopens = 0;
                 app.update(msg)
             }
-            Input::Key(key) => {
+            Some(Input::Key(key)) => {
                 reopens = 0;
                 app.key(&key)
             }
-            Input::Event(Event::Resize(_)) => {
+            Some(Input::Event(Event::Resize(_))) => {
                 reopens = 0;
                 resize(&mut app, session.caps());
                 Effect::Redraw
             }
-            Input::Event(Event::Error(error)) => {
+            Some(Input::Event(Event::Error(error))) => {
                 last_error = Some(error.msg);
                 Effect::Nothing
             }
-            Input::Event(_) | Input::Clipboard(_) => Effect::Nothing,
+            Some(Input::Event(_) | Input::Clipboard(_)) => Effect::Nothing,
         };
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
@@ -389,6 +412,11 @@ fn apply(
             session.reveal(sf, view::TOP, RevealAt::Start)
         }
         Effect::Focus => session.focus(sf, Some(view::SEARCH)),
+        Effect::Search => {
+            session.render(sf, view::view(app))?;
+            session.reveal(sf, view::TOP, RevealAt::Start)?;
+            session.focus(sf, Some(view::SEARCH))
+        }
     }
 }
 

@@ -25,7 +25,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use tern_sdk::Key;
 
-use crate::app::{App, Effect, Msg, NoteLink, Screen};
+use crate::app::{App, Effect, Find, Msg, NoteLink, Screen};
+use crate::search::TextHit;
 use crate::vault::Entry;
 
 const ACCENT: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -39,6 +40,8 @@ const CODE: Style = Style::new().fg(Color::Yellow);
 const ERROR: Style = Style::new().fg(Color::Red);
 
 const WHEEL: isize = 3;
+const INDEX_POLL: Duration = Duration::from_millis(50);
+const CONTEXT_ROWS: usize = 2;
 
 pub fn run(app: App) -> io::Result<()> {
     let mut tui = Tui::new(app);
@@ -46,6 +49,10 @@ pub fn run(app: App) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     loop {
         terminal.draw(|frame| tui.draw(frame))?;
+        if tui.indexing() && !event::poll(INDEX_POLL)? {
+            tui.reload();
+            continue;
+        }
         let mut flow = tui.handle(event::read()?);
         while flow.is_continue() && event::poll(Duration::ZERO)? {
             flow = tui.handle(event::read()?);
@@ -106,6 +113,7 @@ enum Row {
     Dir(String),
     Note(String),
     Hit(String),
+    Text(TextHit),
 }
 
 impl Row {
@@ -114,6 +122,7 @@ impl Row {
             Row::Up => Msg::Up,
             Row::Dir(dir) => Msg::OpenDir(dir.clone()),
             Row::Note(path) | Row::Hit(path) => Msg::OpenNote(path.clone()),
+            Row::Text(hit) => Msg::OpenHit(hit.path.clone(), hit.line),
         }
     }
 }
@@ -169,6 +178,18 @@ struct Panes {
 struct Doc {
     width: u16,
     lines: Vec<Line<'static>>,
+    starts: Vec<usize>,
+}
+
+impl Doc {
+    fn row_of(&self, source: &str, line: usize) -> usize {
+        let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+        let through = self.starts.partition_point(|start| *start <= offset);
+        let Some(block) = through.checked_sub(1).map(|row| self.starts[row]) else {
+            return 0;
+        };
+        self.starts.partition_point(|start| *start < block)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -193,6 +214,7 @@ struct Tui {
     row: Cursor,
     link: Cursor,
     scroll: usize,
+    reveal: Option<usize>,
     doc: Option<Doc>,
     panes: Panes,
 }
@@ -206,6 +228,7 @@ impl Tui {
             row: Cursor::default(),
             link: Cursor::default(),
             scroll: 0,
+            reveal: None,
             doc: None,
             panes: Panes::default(),
         };
@@ -261,6 +284,10 @@ impl Tui {
 
     fn edit(&self, code: KeyCode) -> Command {
         match code {
+            KeyCode::Tab => Command::Send(Msg::Find(match self.app.find {
+                Find::Names => Find::Text,
+                Find::Text => Find::Names,
+            })),
             KeyCode::Char(ch) => Command::Key(typed(ch)),
             KeyCode::Backspace if !self.app.query.is_empty() => {
                 Command::Key(Key::named("backspace"))
@@ -284,7 +311,8 @@ impl Tui {
                     Target::Rows | Target::Doc => Command::Send(Msg::Back),
                 }
             }
-            KeyCode::Char('/') => Command::Send(Msg::FocusSearch),
+            KeyCode::Char('/') => Command::Send(Msg::Find(Find::Names)),
+            KeyCode::Char('?') => Command::Send(Msg::Find(Find::Text)),
             KeyCode::Char('l') if self.linked().is_some() => Command::Links,
             KeyCode::Tab => match self.app.screen {
                 Screen::List => Command::Send(Msg::Note),
@@ -298,6 +326,22 @@ impl Tui {
 
     fn sidebar(&self) -> bool {
         !self.app.narrow() && self.app.note.is_some()
+    }
+
+    fn indexing(&self) -> bool {
+        self.app.text_search() && !self.app.index.ready()
+    }
+
+    fn reload(&mut self) {
+        let rows = rows(&self.app);
+        if rows != self.rows {
+            self.rows = rows;
+            self.row = Cursor::default();
+        }
+    }
+
+    fn row_height(&self) -> u16 {
+        if self.app.text_search() { 2 } else { 1 }
     }
 
     fn list_shown(&self) -> bool {
@@ -327,7 +371,11 @@ impl Tui {
             (MouseEventKind::Down(MouseButton::Left), Target::Doc) => Command::Send(Msg::Note),
             (MouseEventKind::Down(MouseButton::Left), _) => {
                 let (cursor, len) = self.list(target);
-                let index = cursor.top + usize::from(at.y - area.y);
+                let height = match target {
+                    Target::Rows => self.row_height(),
+                    Target::Links | Target::Doc => 1,
+                };
+                let index = cursor.top + usize::from((at.y - area.y) / height);
                 if index < len {
                     Command::Click(target, index)
                 } else {
@@ -365,23 +413,25 @@ impl Tui {
     }
 
     fn page(&self, target: Target) -> isize {
-        let pane = match target {
-            Target::Rows => self.panes.list,
-            Target::Links | Target::Doc => self.panes.note,
+        let rows = match target {
+            Target::Rows => self.panes.list.height / self.row_height(),
+            Target::Links | Target::Doc => self.panes.note.height,
         };
-        usize::from(pane.height)
-            .saturating_sub(1)
-            .max(1)
-            .cast_signed()
+        usize::from(rows).saturating_sub(1).max(1).cast_signed()
     }
 
     fn apply(&mut self, command: Command) -> ControlFlow<()> {
         match command {
             Command::Send(msg) => {
-                if self.typing && msg != Msg::FocusSearch {
+                if self.typing && !matches!(msg, Msg::FocusSearch | Msg::Find(_)) {
                     self.stop_typing()?;
                 }
-                self.update(|app| app.update(msg))
+                let hit = matches!(msg, Msg::OpenHit(..));
+                let flow = self.update(|app| app.update(msg));
+                if hit {
+                    self.reveal = self.app.note.as_ref().and_then(|note| note.line);
+                }
+                flow
             }
             Command::Key(key) => self.update(|app| app.key(&key)),
             Command::Step(target, by) => {
@@ -425,25 +475,31 @@ impl Tui {
         let effect = act(&mut self.app);
         match effect {
             Effect::Quit => return ControlFlow::Break(()),
-            Effect::Top => {
-                self.doc = None;
-                if reading != Reading::of(&self.app) {
-                    self.scroll = 0;
-                    self.link = Cursor::default();
-                }
-                let rows = rows(&self.app);
-                if rows != self.rows {
-                    self.rows = rows;
-                    self.row = Cursor {
-                        at: self.first_row(&dir),
-                        top: 0,
-                    };
-                }
-            }
             Effect::Focus => self.typing = true,
+            Effect::Search => {
+                self.typing = true;
+                self.refresh(&dir, &reading);
+            }
+            Effect::Top => self.refresh(&dir, &reading),
             Effect::Nothing | Effect::Redraw => {}
         }
         ControlFlow::Continue(())
+    }
+
+    fn refresh(&mut self, left: &str, reading: &Reading) {
+        self.doc = None;
+        if *reading != Reading::of(&self.app) {
+            self.scroll = 0;
+            self.link = Cursor::default();
+        }
+        let rows = rows(&self.app);
+        if rows != self.rows {
+            self.rows = rows;
+            self.row = Cursor {
+                at: self.first_row(left),
+                top: 0,
+            };
+        }
     }
 
     fn first_row(&self, left: &str) -> usize {
@@ -463,6 +519,10 @@ impl Tui {
 }
 
 fn rows(app: &App) -> Vec<Row> {
+    if app.text_search() {
+        let hits = app.hits().unwrap_or_default();
+        return hits.into_iter().map(Row::Text).collect();
+    }
     if app.searching() {
         return app
             .results()

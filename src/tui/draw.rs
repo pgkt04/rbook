@@ -6,10 +6,12 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::{ACCENT, Doc, ERROR, FOLDER, MUTED, Row, STRONG, Target, Tui, markdown};
-use crate::app::{Note, NoteLink, Screen};
+use crate::app::{Find, Note, NoteLink, Screen};
 use crate::{vault, view};
 
 const PROMPT: &str = "/ ";
+const TEXT_PROMPT: &str = "? ";
+const INDENT: &str = "  ";
 const DIVIDER: &str = "│";
 const HINT_GAP: &str = "  ";
 const FOCUSED: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -62,7 +64,12 @@ impl Tui {
             self.note_pane(buf, note);
             return;
         }
-        let (list, rest) = cut_left(area, side_width(area.width));
+        let side = if self.app.text_search() {
+            area.width / 2
+        } else {
+            side_width(area.width)
+        };
+        let (list, rest) = cut_left(area, side);
         let (divider, rest) = cut_left(rest, 1);
         let (_, note) = cut_left(rest, 1);
         self.list_pane(buf, list);
@@ -75,7 +82,9 @@ impl Tui {
     fn list_pane(&mut self, buf: &mut Buffer, area: Rect) {
         self.panes.list = area;
         if self.rows.is_empty() {
-            let why = if self.app.searching() {
+            let why = if self.indexing() {
+                "Indexing notes…".to_owned()
+            } else if self.app.searching() {
                 "No matches".to_owned()
             } else {
                 format!("No Markdown files in {}", self.app.vault.root().display())
@@ -84,11 +93,22 @@ impl Tui {
             return;
         }
         let focused = self.target() == Target::Rows;
-        let shown = self.row.fit(self.rows.len(), usize::from(area.height));
-        for (y, index) in (0..).zip(shown) {
-            put(buf, area, y, &row_line(&self.rows[index]));
+        let height = self.row_height();
+        let shown = self
+            .row
+            .fit(self.rows.len(), usize::from(area.height / height));
+        for (slot, index) in (0..).zip(shown) {
+            let y = slot * height;
+            let row = &self.rows[index];
+            put(buf, area, y, &row_line(row));
+            if let Row::Text(hit) = row {
+                let snippet = Line::styled(format!("{INDENT}{}", hit.snippet), MUTED);
+                put(buf, area, y + 1, &snippet);
+            }
             if index == self.row.at {
-                select(buf, area, y, focused);
+                for line in y..y + height {
+                    select(buf, area, line, focused);
+                }
             }
         }
     }
@@ -139,11 +159,19 @@ impl Tui {
         };
         let doc = match self.doc.take() {
             Some(doc) if doc.width == area.width => doc,
-            _ => Doc {
-                width: area.width,
-                lines: markdown::render(&note.source, &note.marks, usize::from(area.width)),
-            },
+            _ => {
+                let rendered = markdown::render(&note.source, &note.marks, usize::from(area.width));
+                Doc {
+                    width: area.width,
+                    lines: rendered.lines,
+                    starts: rendered.starts,
+                }
+            }
         };
+        if let Some(line) = self.reveal.take() {
+            let row = doc.row_of(&note.source, line);
+            self.scroll = row.saturating_sub(super::CONTEXT_ROWS);
+        }
         let height = usize::from(area.height);
         self.scroll = self.scroll.min(doc.lines.len().saturating_sub(height));
         for (y, line) in (0..).zip(doc.lines.iter().skip(self.scroll).take(height)) {
@@ -160,11 +188,15 @@ impl Tui {
     }
 
     fn prompt(&self) -> Line<'_> {
+        let (prompt, placeholder) = match self.app.find {
+            Find::Names => (PROMPT, "Search file names"),
+            Find::Text => (TEXT_PROMPT, "Search inside notes"),
+        };
         let query = match self.app.query.as_str() {
-            "" => Span::styled("Search notes", MUTED),
+            "" => Span::styled(placeholder, MUTED),
             query => Span::raw(query),
         };
-        Line::from(vec![Span::styled(PROMPT, ACCENT), query])
+        Line::from(vec![Span::styled(prompt, ACCENT), query])
     }
 
     fn position(&self) -> Option<String> {
@@ -189,17 +221,23 @@ impl Tui {
         let has_note = self.app.note.is_some();
         let sidebar = self.sidebar();
         let split = self.list_shown() || self.app.narrow();
+        let other = match self.app.find {
+            Find::Names => "search text",
+            Find::Text => "search names",
+        };
         let hints: &[(&str, &str, bool)] = match self.target() {
             Target::Rows if self.typing => &[
                 ("enter", "open", true),
                 ("↑/↓", "choose", true),
+                ("tab", other, true),
                 ("esc", "cancel", true),
             ],
             Target::Rows => &[
                 ("j/k", "move", true),
                 ("enter", "open", true),
                 ("h", "up", can_go_up),
-                ("/", "search", true),
+                ("/", "names", true),
+                ("?", "text", true),
                 ("tab", "note", has_note),
                 ("l", &links, !links.is_empty()),
                 ("b", "sidebar", sidebar),
@@ -209,7 +247,8 @@ impl Tui {
                 ("j/k", "scroll", true),
                 ("h", "back", true),
                 ("l", &links, !links.is_empty()),
-                ("/", "search", true),
+                ("/", "names", true),
+                ("?", "text", true),
                 ("tab", "files", split),
                 ("b", "sidebar", sidebar),
                 ("q", "quit", true),
@@ -309,6 +348,7 @@ fn row_line(row: &Row) -> Line<'_> {
         Row::Up => Line::raw(".."),
         Row::Dir(dir) => Line::styled(format!("{}/", vault::name(dir)), FOLDER),
         Row::Note(path) => Line::raw(vault::name(path)),
+        Row::Text(hit) => Line::raw(hit.path.as_str()),
         Row::Hit(path) => {
             let folder = match vault::parent(path) {
                 "" => "/",

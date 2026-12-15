@@ -17,13 +17,20 @@ const CELL_GAP: &str = " │ ";
 const RULE: &str = "─";
 const RULE_CROSS: &str = "─┼─";
 
-pub fn render(source: &str, marks: &[String], width: usize) -> Vec<Line<'static>> {
+pub struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    pub starts: Vec<usize>,
+}
+
+pub fn render(source: &str, marks: &[String], width: usize) -> Rendered {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut writer = Writer {
         marks,
         width,
         lines: Vec::new(),
+        starts: Vec::new(),
+        at: 0,
         gapped: false,
         frames: Vec::new(),
         styles: Vec::new(),
@@ -33,11 +40,33 @@ pub fn render(source: &str, marks: &[String], width: usize) -> Vec<Line<'static>
         raw: None,
         table: Vec::new(),
     };
-    for event in Parser::new_ext(source, options) {
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        if starts_block(&event) {
+            writer.at = range.start;
+        }
         writer.event(event);
     }
     writer.flush();
-    writer.lines
+    Rendered {
+        lines: writer.lines,
+        starts: writer.starts,
+    }
+}
+
+fn starts_block(event: &Event<'_>) -> bool {
+    matches!(
+        event,
+        Event::Rule
+            | Event::Start(
+                Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::CodeBlock(_)
+                    | Tag::HtmlBlock
+                    | Tag::Item
+                    | Tag::TableHead
+                    | Tag::TableRow
+            )
+    )
 }
 
 #[derive(Clone)]
@@ -92,6 +121,8 @@ struct Writer<'a> {
     marks: &'a [String],
     width: usize,
     lines: Vec<Line<'static>>,
+    starts: Vec<usize>,
+    at: usize,
     gapped: bool,
     frames: Vec<Frame>,
     styles: Vec<Style>,
@@ -279,7 +310,11 @@ impl Writer<'_> {
         if marker_waits || self.gapped || self.lines.is_empty() {
             return;
         }
+        let before = self.starts.last().copied();
         self.emit(Vec::new());
+        if let (Some(start), Some(before)) = (self.starts.last_mut(), before) {
+            *start = before;
+        }
         self.gapped = true;
     }
 
@@ -305,6 +340,7 @@ impl Writer<'_> {
         }
         line.extend(spans);
         self.lines.push(Line::from(line));
+        self.starts.push(self.at);
         self.gapped = false;
     }
 
@@ -542,7 +578,7 @@ mod tests {
     }
 
     fn plain(source: &str, width: usize) -> Vec<String> {
-        text(&render(source, &[], width))
+        text(&render(source, &[], width).lines)
     }
 
     fn style_of(lines: &[Line<'_>], content: &str) -> Style {
@@ -560,7 +596,8 @@ mod tests {
             "# Title\n\nSome *soft* and **loud** `code` ~~gone~~.\n\n### Deep\n",
             &[],
             60,
-        );
+        )
+        .lines;
         assert_eq!(
             text(&lines),
             ["Title", "", "Some soft and loud code gone.", "", "Deep"]
@@ -634,7 +671,7 @@ mod tests {
     #[test]
     fn code_blocks_keep_their_lines_and_indentation() {
         let source = "before\n\n```rust\nfn main() {\n\tlet x = 1;\n\n}\n```\n";
-        let lines = render(source, &[], 40);
+        let lines = render(source, &[], 40).lines;
         assert_eq!(
             text(&lines),
             [
@@ -656,7 +693,7 @@ mod tests {
     #[test]
     fn wikilink_marks_are_styled_but_not_inside_code() {
         let marks = ["[[Other Note]]".to_string()];
-        let lines = render("See [[Other Note]] and `[[Other Note]]`.\n", &marks, 60);
+        let lines = render("See [[Other Note]] and `[[Other Note]]`.\n", &marks, 60).lines;
         assert_eq!(text(&lines), ["See [[Other Note]] and [[Other Note]]."]);
         let styles: Vec<Style> = lines[0]
             .spans
@@ -675,7 +712,8 @@ mod tests {
             "[site](https://example.com) [note](other.md) <https://example.org>\n",
             &[],
             80,
-        );
+        )
+        .lines;
         assert_eq!(
             text(&lines),
             ["site (https://example.com) note https://example.org"]
@@ -717,12 +755,51 @@ mod tests {
     }
 
     #[test]
+    fn every_line_knows_where_its_block_starts_in_the_source() {
+        let source = "# Title\n\nfirst paragraph wraps\nonto more lines\n\n- one\n- two\n";
+        let rendered = render(source, &[], 12);
+        let starts: Vec<&str> = rendered
+            .starts
+            .iter()
+            .map(|start| source[*start..].lines().next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            text(&rendered.lines),
+            [
+                "Title",
+                "",
+                "first",
+                "paragraph",
+                "wraps onto",
+                "more lines",
+                "",
+                "• one",
+                "• two"
+            ]
+        );
+        assert_eq!(
+            starts,
+            [
+                "# Title",
+                "# Title",
+                "first paragraph wraps",
+                "first paragraph wraps",
+                "first paragraph wraps",
+                "first paragraph wraps",
+                "first paragraph wraps",
+                "- one",
+                "- two"
+            ]
+        );
+    }
+
+    #[test]
     fn no_line_is_wider_than_the_pane() {
         let source = "# A fairly long heading for a small pane\n\n\
             > - nested **quote** list item with `inline code` inside it\n\n\
             1. numbered item that keeps going and going past the edge\n";
         for width in [12, 16, 23, 40] {
-            for line in render(source, &[], width) {
+            for line in render(source, &[], width).lines {
                 assert!(line.width() <= width, "{width}: {line:?}");
             }
         }

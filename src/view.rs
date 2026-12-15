@@ -2,10 +2,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tern_sdk::ui::{self, Node, View};
 
-use crate::app::{App, Msg, Note, Screen};
+use crate::app::{App, Find, Msg, Note, Screen};
 use crate::vault::{self, Entry};
 
-pub const SEARCH: &str = "dock.search";
+pub const SEARCH: &str = "dock.find-row.search";
 pub const TOP: &str = "main.head";
 
 pub const LIST_BASIS: f64 = 0.25;
@@ -13,6 +13,9 @@ pub const LIST_MAX_CH: f64 = 32.0;
 
 const SIDE: &str = "rbook.side";
 const LIST: &str = "rbook.list";
+const HITS: &str = "rbook.hits";
+const HITS_BASIS: f64 = 0.45;
+const HITS_MAX_CH: f64 = 60.0;
 
 pub const STYLE: &str = r#"
 [data-role="rbook.side"] {
@@ -20,8 +23,17 @@ pub const STYLE: &str = r#"
   top: 12px;
   align-self: flex-start;
 }
-[data-role="rbook.side"] [data-role="rbook.list"] {
+[data-role="rbook.side"] :is([data-role="rbook.list"], [data-role="rbook.hits"]) {
   max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
+}
+[data-role="rbook.hits"] > * {
+  flex-wrap: wrap;
+  row-gap: 0;
+  padding-block: 6px;
+}
+[data-role="rbook.hits"] > * > :nth-child(2) {
+  flex-basis: 100%;
+  white-space: normal;
 }
 "#;
 
@@ -43,11 +55,16 @@ fn main(app: &App) -> Node<Msg> {
     } else if app.list_collapsed() {
         col.children(note_body(app)).into()
     } else {
+        let (basis, max_ch) = if app.text_search() {
+            (HITS_BASIS, HITS_MAX_CH)
+        } else {
+            (LIST_BASIS, LIST_MAX_CH)
+        };
         let side = ui::col()
             .key("side")
             .role(SIDE)
-            .basis(LIST_BASIS)
-            .max(ui::Bound::w(ui::Extent::Ch(LIST_MAX_CH)))
+            .basis(basis)
+            .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
             .shrink(0.0)
             .child(list_body(app));
         let pane = ui::col()
@@ -154,6 +171,9 @@ fn list_body(app: &App) -> Node<Msg> {
 }
 
 fn search_body(app: &App) -> Node<Msg> {
+    if app.find == Find::Text {
+        return hits_body(app);
+    }
     let results = app.results();
     if results.is_empty() {
         return muted("list", "No matches");
@@ -167,6 +187,24 @@ fn search_body(app: &App) -> Node<Msg> {
             .on_select(open_note(path))
     });
     ui::list().key("list").role(LIST).children(rows).into()
+}
+
+fn hits_body(app: &App) -> Node<Msg> {
+    let Some(hits) = app.hits() else {
+        return muted("list", "Indexing notes…");
+    };
+    if hits.is_empty() {
+        return muted("list", "No matches");
+    }
+    let rows = hits.into_iter().map(|hit| {
+        let key = row_key(("hit", hit.path.as_str()));
+        let (path, line) = (hit.path.clone(), hit.line);
+        ui::item(hit.path)
+            .key(key)
+            .detail(hit.snippet)
+            .on_select(move |_| Msg::OpenHit(path.clone(), line))
+    });
+    ui::list().key("list").role(HITS).children(rows).into()
 }
 
 fn note_body(app: &App) -> Vec<Node<Msg>> {
@@ -247,11 +285,35 @@ fn dock(app: &App) -> Node<Msg> {
     }
     items.push(ui::spacer().key("gap").size("none").grow(1.0).into());
     items.push(quiet("quit", "Quit", Msg::Quit));
+    let find = ui::tabs()
+        .key("find")
+        .variant(ui::TabsVariant::Segmented)
+        .tab(NAMES, "Names")
+        .tab(TEXT, "Text")
+        .active(match app.find {
+            Find::Names => NAMES,
+            Find::Text => TEXT,
+        })
+        .on_select(|tab| {
+            Msg::Find(match tab {
+                TEXT => Find::Text,
+                _ => Find::Names,
+            })
+        });
+    let search = ui::row()
+        .key("find-row")
+        .gap("sm")
+        .align("center")
+        .child(find)
+        .child(search(app));
     ui::col()
         .child(ui::row().key("bar").gap("sm").children(items))
-        .child(search(app))
+        .child(search)
         .into()
 }
+
+const NAMES: &str = "names";
+const TEXT: &str = "text";
 
 fn quiet(key: &str, label: &str, msg: Msg) -> Node<Msg> {
     ui::button(label)
@@ -268,9 +330,13 @@ fn button(key: &str, label: &str, msg: Msg) -> Node<Msg> {
 fn search(app: &App) -> Node<Msg> {
     ui::input()
         .key("search")
+        .grow(1.0)
         .text(app.query.clone())
         .cursor(app.query.encode_utf16().count())
-        .placeholder("Search notes")
+        .placeholder(match app.find {
+            Find::Names => "Search file names",
+            Find::Text => "Search inside notes",
+        })
         .clear(true)
         .on_action("clear", Msg::ClearSearch)
         .on_focus(Msg::FocusSearch)
@@ -349,8 +415,94 @@ mod tests {
                 },
             ],
             error: None,
+            line: None,
         });
         app
+    }
+
+    fn on_disk(name: &str, cols: u32) -> App {
+        let root = std::env::temp_dir().join(format!("rbook-view-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("zoo")).expect("temp dir");
+        std::fs::write(root.join("plan.md"), "# Plan\n\nA zebra crossing.\n").expect("note");
+        std::fs::write(root.join("zoo/visit.md"), "We saw a zebra.\n").expect("note");
+        let mut app = App::new(Vault::from_paths(&root, ["plan.md", "zoo/visit.md"]));
+        app.index.set(crate::search::TextIndex::build(&app.vault));
+        let _ = std::fs::remove_dir_all(&root);
+        app.cols = cols;
+        app
+    }
+
+    #[test]
+    fn the_dock_switches_between_names_and_text_search() {
+        let mut a = app(40);
+        let (_, dock) = regions(&a);
+        let tabs = find(&dock, "find").expect("find");
+        assert_eq!(tabs.kind(), "tabs");
+        assert_eq!(tabs.props()["active"], "names");
+        let ids: Vec<&str> = tabs.props()["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|tab| tab["id"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(ids, ["names", "text"]);
+        let input = find(&dock, "search").expect("search");
+        assert_eq!(input.props()["placeholder"], "Search file names");
+        assert_eq!(a.update(Msg::Find(Find::Text)), crate::app::Effect::Search);
+        let (_, dock) = regions(&a);
+        assert_eq!(find(&dock, "find").expect("find").props()["active"], "text");
+        let input = find(&dock, "search").expect("search");
+        assert_eq!(input.props()["placeholder"], "Search inside notes");
+    }
+
+    #[test]
+    fn text_results_show_the_path_and_the_matching_line() {
+        let mut a = on_disk("hits", 40);
+        a.find = Find::Text;
+        a.query = "zebra".into();
+        let (main, _) = regions(&a);
+        let list = find(&main, "list").expect("list");
+        assert_eq!(list.kind(), "list");
+        assert_eq!(list.props()["role"], HITS);
+        assert_eq!(labels(list), ["plan.md", "zoo/visit.md"]);
+        let details: Vec<&str> = list
+            .child_nodes()
+            .iter()
+            .map(|row| row.props()["detail"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(details, ["A zebra crossing.", "We saw a zebra."]);
+        a.query = "qqqq".into();
+        let (main, _) = regions(&a);
+        assert_eq!(
+            find(&main, "list").expect("list").props()["text"],
+            "No matches"
+        );
+        a.find = Find::Names;
+        a.query = "visit".into();
+        let (main, _) = regions(&a);
+        let list = find(&main, "list").expect("list");
+        assert_eq!(list.props()["role"], LIST);
+        assert_eq!(labels(list), ["visit"]);
+    }
+
+    #[test]
+    fn text_results_wait_for_the_index_and_widen_the_side_column() {
+        let mut a = app(200);
+        a.find = Find::Text;
+        let (main, _) = regions(&a);
+        assert_eq!(
+            find(&main, "side").expect("side").props()["basis"],
+            LIST_BASIS
+        );
+        a.query = "x".into();
+        let (main, _) = regions(&a);
+        assert_eq!(
+            find(&main, "side").expect("side").props()["basis"],
+            HITS_BASIS
+        );
+        let waiting = find(&main, "list").expect("list");
+        assert_eq!(waiting.props()["text"], "Indexing notes…");
     }
 
     #[test]
@@ -359,8 +511,14 @@ mod tests {
         assert_eq!(main.kind(), "col");
         assert_eq!(key(&main.child_nodes()[0]), "head");
         let top: Vec<&str> = dock.child_nodes().iter().map(key).collect();
-        assert_eq!(top, ["bar", "search"]);
-        assert_eq!(dock.child_nodes()[1].kind(), "input");
+        assert_eq!(top, ["bar", "find-row"]);
+        let row: Vec<&str> = dock.child_nodes()[1]
+            .child_nodes()
+            .iter()
+            .map(key)
+            .collect();
+        assert_eq!(row, ["find", "search"]);
+        assert_eq!(find(&dock, "search").expect("search").kind(), "input");
         let strip = bar(&dock);
         assert_eq!(strip.kind(), "row");
         let buttons: Vec<&str> = strip.child_nodes().iter().map(key).collect();

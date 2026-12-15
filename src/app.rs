@@ -1,13 +1,17 @@
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
 use tern_sdk::Key;
 
 use crate::links;
-use crate::search;
+use crate::search::{self, TextHit, TextIndex};
 use crate::vault::{self, Vault};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     OpenDir(String),
     OpenNote(String),
+    OpenHit(String, usize),
     Up,
     Back,
     Files,
@@ -16,7 +20,38 @@ pub enum Msg {
     ToggleLinks,
     ClearSearch,
     FocusSearch,
+    Find(Find),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Find {
+    #[default]
+    Names,
+    Text,
+}
+
+#[derive(Clone, Default)]
+pub struct Index(Arc<OnceLock<TextIndex>>);
+
+impl Index {
+    pub fn set(&self, index: TextIndex) {
+        let _ = self.0.set(index);
+    }
+
+    pub fn ready(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+impl fmt::Debug for Index {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.ready() {
+            "Index(ready)"
+        } else {
+            "Index(building)"
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +66,7 @@ pub enum Effect {
     Redraw,
     Top,
     Focus,
+    Search,
     Quit,
 }
 
@@ -49,6 +85,7 @@ pub struct Note {
     pub marks: Vec<String>,
     pub links: Vec<NoteLink>,
     pub error: Option<String>,
+    pub line: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +93,8 @@ pub struct App {
     pub vault: Vault,
     pub dir: String,
     pub query: String,
+    pub find: Find,
+    pub index: Index,
     pub screen: Screen,
     pub note: Option<Note>,
     pub history: Vec<String>,
@@ -75,6 +114,8 @@ impl App {
             vault,
             dir: String::new(),
             query: String::new(),
+            find: Find::Names,
+            index: Index::default(),
             screen: Screen::List,
             note: None,
             history: Vec::new(),
@@ -110,6 +151,15 @@ impl App {
         search::rank(&self.vault, &self.query)
     }
 
+    pub fn text_search(&self) -> bool {
+        self.find == Find::Text && self.searching()
+    }
+
+    pub fn hits(&self) -> Option<Vec<TextHit>> {
+        let index = self.index.0.get()?;
+        Some(index.search(&self.query))
+    }
+
     pub fn update(&mut self, msg: Msg) -> Effect {
         let effect = self.apply(msg);
         self.settle();
@@ -137,8 +187,17 @@ impl App {
             }
             Msg::OpenNote(path) => {
                 self.remember_current(&path);
-                self.load(&path);
+                self.load(&path, None);
                 Effect::Top
+            }
+            Msg::OpenHit(path, line) => {
+                self.remember_current(&path);
+                self.load(&path, Some(line));
+                Effect::Top
+            }
+            Msg::Find(find) => {
+                self.find = find;
+                Effect::Search
             }
             Msg::Up => self.up(),
             Msg::Back => self.back(),
@@ -210,9 +269,9 @@ impl App {
         }
     }
 
-    fn load(&mut self, path: &str) {
+    fn load(&mut self, path: &str, line: Option<usize>) {
         let note = match self.vault.read(path) {
-            Ok(text) => self.parse(path, &text),
+            Ok(text) => self.parse(path, &text, line),
             Err(err) => failed(path, &err),
         };
         self.note = Some(note);
@@ -222,8 +281,9 @@ impl App {
         self.query.clear();
     }
 
-    fn parse(&self, path: &str, text: &str) -> Note {
+    fn parse(&self, path: &str, text: &str, line: Option<usize>) -> Note {
         let body = links::body(text);
+        let skipped = text[..text.len() - body.len()].matches('\n').count();
         let rewritten = links::rewrite(body);
         let links = links::scan(body)
             .into_iter()
@@ -240,6 +300,7 @@ impl App {
             marks: rewritten.marks,
             links,
             error: None,
+            line: line.map(|line| line.saturating_sub(skipped + 1)),
         }
     }
 
@@ -256,7 +317,7 @@ impl App {
         match self.screen {
             Screen::Note => {
                 match self.history.pop() {
-                    Some(path) => self.load(&path),
+                    Some(path) => self.load(&path, None),
                     None => {
                         self.screen = Screen::List;
                         self.note = None;
@@ -288,9 +349,18 @@ impl App {
     }
 
     fn open_first(&mut self) -> Effect {
-        let first = self.results().first().map(|path| path.to_string());
+        let first = match self.find {
+            Find::Names => self
+                .results()
+                .first()
+                .map(|path| Msg::OpenNote(path.to_string())),
+            Find::Text => self
+                .hits()
+                .and_then(|hits| hits.into_iter().next())
+                .map(|hit| Msg::OpenHit(hit.path, hit.line)),
+        };
         match first {
-            Some(path) => self.update(Msg::OpenNote(path)),
+            Some(msg) => self.update(msg),
             None => Effect::Nothing,
         }
     }
@@ -313,6 +383,7 @@ fn failed(path: &str, err: &std::io::Error) -> Note {
         marks: Vec::new(),
         links: Vec::new(),
         error: Some(err.to_string()),
+        line: None,
     }
 }
 
@@ -497,6 +568,83 @@ mod tests {
         app.update(Msg::OpenNote("x/a.md".into()));
         app.update(Msg::Files);
         assert_eq!(app.screen, Screen::List);
+    }
+
+    fn on_disk(name: &str, notes: &[(&str, &str)]) -> App {
+        let root = std::env::temp_dir().join(format!("rbook-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp dir");
+        for (path, text) in notes {
+            std::fs::write(root.join(path), text).expect("write note");
+        }
+        let app = App::new(Vault::from_paths(
+            &root,
+            notes.iter().map(|(path, _)| *path),
+        ));
+        app.index.set(TextIndex::build(&app.vault));
+        app
+    }
+
+    #[test]
+    fn text_search_waits_for_the_index_then_finds_words_inside_notes() {
+        let mut app = app(&["a.md"]);
+        app.update(Msg::Find(Find::Text));
+        app.key(&typed("z"));
+        assert!(app.text_search());
+        assert_eq!(app.hits(), None);
+        assert_eq!(app.key(&Key::named("enter")), Effect::Nothing);
+        let mut app = on_disk(
+            "text",
+            &[
+                ("plan.md", "# Plan\n\nA zebra crossing.\n"),
+                ("other.md", "stripes\n"),
+            ],
+        );
+        let root = app.vault.root().to_path_buf();
+        for ch in "zebra".chars() {
+            app.key(&typed(&ch.to_string()));
+        }
+        assert!(app.results().is_empty());
+        assert!(!app.text_search());
+        assert_eq!(app.update(Msg::Find(Find::Text)), Effect::Search);
+        assert_eq!(app.query, "zebra");
+        let hits = app.hits().expect("index");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "plan.md");
+        assert_eq!(
+            (hits[0].line, hits[0].snippet.as_str()),
+            (3, "A zebra crossing.")
+        );
+        assert_eq!(app.key(&Key::named("enter")), Effect::Top);
+        let _ = std::fs::remove_dir_all(root);
+        let note = app.note.as_ref().expect("note");
+        assert_eq!((note.path.as_str(), note.line), ("plan.md", Some(2)));
+        assert!(app.query.is_empty());
+        assert_eq!(app.find, Find::Text);
+    }
+
+    #[test]
+    fn a_hit_line_is_counted_after_the_front_matter() {
+        let mut app = on_disk(
+            "line",
+            &[("n.md", "---\ntitle: x\n---\n# Hello\n\nfind me\n")],
+        );
+        let root = app.vault.root().to_path_buf();
+        app.update(Msg::OpenHit("n.md".into(), 6));
+        app.update(Msg::OpenNote("n.md".into()));
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(app.history.len(), 0);
+        assert_eq!(app.note.as_ref().expect("note").line, None);
+        let mut app = on_disk(
+            "line-2",
+            &[("n.md", "---\ntitle: x\n---\n# Hello\n\nfind me\n")],
+        );
+        let root = app.vault.root().to_path_buf();
+        app.update(Msg::OpenHit("n.md".into(), 6));
+        let _ = std::fs::remove_dir_all(root);
+        let note = app.note.as_ref().expect("note");
+        assert_eq!(note.line, Some(2));
+        assert_eq!(note.source.lines().nth(2), Some("find me"));
     }
 
     #[test]

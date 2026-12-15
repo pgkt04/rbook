@@ -6,6 +6,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 use super::*;
+use crate::search::TextIndex;
 use crate::vault::Vault;
 
 const NOTES: [(&str, &str); 5] = [
@@ -43,6 +44,12 @@ impl Fixture {
 
     fn tui(&self) -> Tui {
         Tui::new(App::new(Vault::open(&self.0).expect("vault")))
+    }
+
+    fn indexed(&self) -> Tui {
+        let tui = self.tui();
+        tui.app.index.set(TextIndex::build(&tui.app.vault));
+        tui
     }
 }
 
@@ -120,7 +127,7 @@ fn root_list_shows_folders_then_notes_beside_an_empty_pane() {
         ["archive/", "projects/", "inbox.md", "long.md", ""]
     );
     assert_eq!(note[0], "Pick a note");
-    assert_eq!(screen[7], "j/k move  enter open  / search  q quit");
+    assert_eq!(screen[7], "j/k move  enter open  / names  ? text  q quit");
 }
 
 #[test]
@@ -195,7 +202,7 @@ fn an_open_note_is_rendered_beside_the_list() {
     );
     assert_eq!(
         shown[13],
-        "j/k scroll  h back  l links 2  / search  tab files  b sidebar  q quit"
+        "j/k scroll  h back  l links 2  / names  ? text  tab files  b sidebar  q quit"
     );
 }
 
@@ -216,7 +223,7 @@ fn the_sidebar_key_gives_the_note_the_whole_width_centered() {
     assert_eq!(shown[2], format!("{:20}Inbox", ""));
     assert_eq!(
         shown[13],
-        "j/k scroll  h back  l links 2  / search  b sidebar  q quit"
+        "j/k scroll  h back  l links 2  / names  ? text  b sidebar  q quit"
     );
     let _ = press(&mut tui, KeyCode::Tab);
     assert_eq!(tui.app.screen, Screen::Note);
@@ -318,8 +325,11 @@ fn search_lists_matches_as_you_type_and_enter_opens_the_chosen_one() {
     let mut tui = fixture.tui();
     keys(&mut tui, "/");
     let shown = screen(&mut tui, 100, 8);
-    assert_eq!(shown[6], "/ Search notes");
-    assert_eq!(shown[7], "enter open  ↑/↓ choose  esc cancel");
+    assert_eq!(shown[6], "/ Search file names");
+    assert_eq!(
+        shown[7],
+        "enter open  ↑/↓ choose  tab search text  esc cancel"
+    );
     keys(&mut tui, "idea");
     let shown = screen(&mut tui, 100, 8);
     assert_eq!(panes(&shown).0[..2], ["ideas  projects", ""]);
@@ -340,6 +350,99 @@ fn search_lists_matches_as_you_type_and_enter_opens_the_chosen_one() {
     assert_eq!(panes(&shown).1[1], "Ideas");
     assert_eq!(shown.len(), 8);
     assert!(!shown[6].starts_with('/'));
+}
+
+#[test]
+fn text_search_lists_the_path_over_the_matching_line() {
+    let fixture = Fixture::new("text");
+    let mut tui = fixture.indexed();
+    keys(&mut tui, "?");
+    let shown = screen(&mut tui, 100, 10);
+    assert_eq!(shown[8], "? Search inside notes");
+    assert_eq!(
+        shown[9],
+        "enter open  ↑/↓ choose  tab search names  esc cancel"
+    );
+    keys(&mut tui, "nothing");
+    let shown = screen(&mut tui, 100, 10);
+    let (list, _) = panes(&shown);
+    assert_eq!(list[..3], ["projects/ideas.md", "  Nothing yet.", ""]);
+    assert_eq!(shown[1].find('│'), Some(50));
+    assert_eq!(shown[8], "? nothing");
+    let _ = press(&mut tui, KeyCode::Tab);
+    assert_eq!(tui.app.find, Find::Names);
+    assert!(tui.typing);
+    assert_eq!(panes(&screen(&mut tui, 100, 10)).0[0], "No matches");
+    let _ = press(&mut tui, KeyCode::Tab);
+    let _ = press(&mut tui, KeyCode::Enter);
+    assert_eq!(
+        tui.app.note.as_ref().map(|n| n.path.as_str()),
+        Some("projects/ideas.md")
+    );
+    assert!(!tui.typing && tui.app.query.is_empty());
+}
+
+#[test]
+fn opening_a_text_hit_scrolls_the_note_to_the_matching_line() {
+    let fixture = Fixture::new("reveal");
+    let mut tui = fixture.indexed();
+    screen(&mut tui, 60, 12);
+    keys(&mut tui, "?line 31");
+    let Some(Row::Text(hit)) = tui.rows.first().cloned() else {
+        panic!("{:?}", tui.rows);
+    };
+    assert_eq!(
+        (hit.path.as_str(), hit.line, hit.snippet.as_str()),
+        ("long.md", 61, "line 31")
+    );
+    let _ = press(&mut tui, KeyCode::Enter);
+    let shown = screen(&mut tui, 60, 12);
+    assert_eq!(shown[1..4], ["line 30", "", "line 31"]);
+    keys(&mut tui, "k");
+    assert_eq!(screen(&mut tui, 60, 12)[2], "line 30");
+}
+
+#[test]
+fn text_hits_are_two_rows_tall_for_the_cursor_and_the_mouse() {
+    let fixture = Fixture::new("tall");
+    let mut tui = fixture.indexed();
+    keys(&mut tui, "?the");
+    let shown = screen(&mut tui, 100, 12);
+    let hits: Vec<String> = tui
+        .rows
+        .iter()
+        .map(|row| match row {
+            Row::Text(hit) => hit.path.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(hits.len() >= 2, "{hits:?}");
+    let (list, _) = panes(&shown);
+    assert_eq!(list[0], hits[0]);
+    assert_eq!(list[2], hits[1]);
+    let _ = press(&mut tui, KeyCode::Down);
+    assert_eq!(tui.row.at, 1);
+    let click = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut tui, click, 3, 4);
+    assert_eq!(
+        tui.app.note.as_ref().map(|n| n.path.clone()),
+        Some(hits[1].clone())
+    );
+}
+
+#[test]
+fn text_search_says_it_is_indexing_until_the_index_arrives() {
+    let fixture = Fixture::new("indexing");
+    let mut tui = fixture.tui();
+    keys(&mut tui, "?zzz");
+    assert!(tui.indexing());
+    assert_eq!(panes(&screen(&mut tui, 100, 8)).0[0], "Indexing notes…");
+    assert_eq!(tui.command(&key(KeyCode::Enter)), Command::Nothing);
+    tui.app.query = "nothing".into();
+    tui.app.index.set(TextIndex::build(&tui.app.vault));
+    assert!(!tui.indexing());
+    tui.reload();
+    assert_eq!(panes(&screen(&mut tui, 100, 8)).0[0], "projects/ideas.md");
 }
 
 #[test]
@@ -457,12 +560,16 @@ fn hints_that_do_not_fit_are_left_out_whole() {
     let mut tui = fixture.tui();
     open_inbox(&mut tui);
     assert_eq!(
+        screen(&mut tui, 66, 6)[5],
+        "j/k scroll  h back  l links 2  / names  ? text  tab files  q quit"
+    );
+    assert_eq!(
         screen(&mut tui, 60, 6)[5],
-        "j/k scroll  h back  l links 2  / search  tab files  q quit"
+        "j/k scroll  h back  l links 2  / names  ? text  tab files"
     );
     assert_eq!(
         screen(&mut tui, 40, 6)[5],
-        "j/k scroll  h back  l links 2  / search"
+        "j/k scroll  h back  l links 2  / names"
     );
     assert_eq!(screen(&mut tui, 9, 6)[5], "");
 }
@@ -500,7 +607,10 @@ fn a_note_that_cannot_be_read_shows_the_error() {
     assert_eq!(shown[0], "gone.md  gone.md");
     assert!(!shown[1].is_empty());
     assert_eq!(tui.command(&key(KeyCode::Char('l'))), Command::Nothing);
-    assert_eq!(shown[5], "j/k scroll  h back  / search  tab files  q quit");
+    assert_eq!(
+        shown[5],
+        "j/k scroll  h back  / names  ? text  tab files  q quit"
+    );
 }
 
 #[test]
@@ -545,7 +655,11 @@ fn browsing_keys_map_to_app_messages_and_moves() {
     assert_eq!(command(&tui, KeyCode::Char('q')), Command::Send(Msg::Quit));
     assert_eq!(
         command(&tui, KeyCode::Char('/')),
-        Command::Send(Msg::FocusSearch)
+        Command::Send(Msg::Find(Find::Names))
+    );
+    assert_eq!(
+        command(&tui, KeyCode::Char('?')),
+        Command::Send(Msg::Find(Find::Text))
     );
     for (code, by) in [
         (KeyCode::Char('j'), 1),
@@ -634,7 +748,10 @@ fn typing_keys_edit_the_query_instead_of_browsing() {
     }
     assert_eq!(command(&tui, KeyCode::Esc), Command::Stop);
     assert_eq!(command(&tui, KeyCode::Backspace), Command::Stop);
-    assert_eq!(command(&tui, KeyCode::Tab), Command::Nothing);
+    assert_eq!(
+        command(&tui, KeyCode::Tab),
+        Command::Send(Msg::Find(Find::Text))
+    );
     assert_eq!(command(&tui, KeyCode::Down), Command::Step(Target::Rows, 1));
     keys(&mut tui, "Plan");
     assert_eq!(tui.app.query, "Plan");
