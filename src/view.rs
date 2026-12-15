@@ -1,0 +1,456 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use tern_sdk::ui::{self, Node, View};
+
+use crate::app::{App, Msg, Note, Screen};
+use crate::vault::{self, Entry};
+
+pub const SEARCH: &str = "dock.search";
+pub const TOP: &str = "main.head";
+
+const LIST_BASIS: f64 = 0.25;
+const LIST_MAX_CH: f64 = 32.0;
+
+pub fn view(app: &App) -> View<Msg> {
+    View::new().main(main(app)).dock(dock(app))
+}
+
+fn main(app: &App) -> Node<Msg> {
+    let col = ui::col().child(head(app));
+    if app.narrow() {
+        match app.screen {
+            Screen::List => col.child(list_body(app)),
+            Screen::Note => col.children(note_body(app)),
+        }
+        .into()
+    } else {
+        let side = ui::col()
+            .key("side")
+            .basis(LIST_BASIS)
+            .max(ui::Bound::w(ui::Extent::Ch(LIST_MAX_CH)))
+            .shrink(0.0)
+            .child(list_body(app));
+        let pane = ui::col()
+            .key("pane")
+            .basis(0.0)
+            .grow(1.0)
+            .children(note_body(app));
+        let split = ui::row()
+            .key("split")
+            .align("start")
+            .gap("md")
+            .child(side)
+            .child(pane);
+        col.child(split).into()
+    }
+}
+
+fn head(app: &App) -> Node<Msg> {
+    match (app.screen, &app.note) {
+        (Screen::Note, Some(note)) if app.narrow() => ui::text(vec![
+            ui::span(note.title.clone()).style("strong"),
+            ui::span("  "),
+            ui::span(note.path.clone()).style("path"),
+        ])
+        .key("head")
+        .into(),
+        _ => ui::text(breadcrumb(app)).key("head").tone("muted").into(),
+    }
+}
+
+fn root_name(app: &App) -> String {
+    app.vault
+        .root()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "rbook".to_owned())
+}
+
+fn breadcrumb(app: &App) -> String {
+    let mut parts = vec![root_name(app)];
+    parts.extend(
+        app.dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    parts.join(" / ")
+}
+
+fn stem(path: &str) -> &str {
+    let name = vault::name(path);
+    match name.rfind('.') {
+        Some(at) if at > 0 => &name[..at],
+        _ => name,
+    }
+}
+
+fn row_key(seed: impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    seed.hash(&mut hasher);
+    format!("n{:016x}", hasher.finish())
+}
+
+fn open_note(path: &str) -> impl Fn(&str) -> Msg + Send + Sync + 'static {
+    let path = path.to_owned();
+    move |_| Msg::OpenNote(path.clone())
+}
+
+fn muted(key: &str, text: impl Into<String>) -> Node<Msg> {
+    ui::text(text.into()).key(key).tone("muted").into()
+}
+
+fn list_body(app: &App) -> Node<Msg> {
+    if !app.query.trim().is_empty() {
+        return search_body(app);
+    }
+    if app.vault.notes().is_empty() {
+        let root = app.vault.root().display().to_string();
+        return muted("list", format!("No Markdown files in {root}"));
+    }
+    let mut rows: Vec<Node<Msg>> = Vec::new();
+    if !app.dir.is_empty() {
+        rows.push(ui::item("..").key("up").on_select(|_| Msg::Up).into());
+    }
+    for entry in app.vault.children(&app.dir) {
+        let row = match entry {
+            Entry::Dir(dir) => {
+                let label = format!("{}/", vault::name(&dir));
+                ui::item(label)
+                    .key(row_key(("dir", dir.as_str())))
+                    .on_select(move |_| Msg::OpenDir(dir.clone()))
+            }
+            Entry::Note(path) => ui::item(vault::name(&path).to_owned())
+                .key(row_key(("note", path.as_str())))
+                .on_select(open_note(&path)),
+        };
+        rows.push(row.into());
+    }
+    ui::list().key("list").children(rows).into()
+}
+
+fn search_body(app: &App) -> Node<Msg> {
+    let results = app.results();
+    if results.is_empty() {
+        return muted("list", "No matches");
+    }
+    let rows = results.into_iter().map(|path| {
+        let dir = vault::parent(path);
+        let detail = if dir.is_empty() { "/" } else { dir };
+        ui::item(stem(path).to_owned())
+            .key(row_key(("note", path)))
+            .detail(detail.to_owned())
+            .on_select(open_note(path))
+    });
+    ui::list().key("list").children(rows).into()
+}
+
+fn note_body(app: &App) -> Vec<Node<Msg>> {
+    let Some(note) = &app.note else {
+        return vec![muted("hint", "Pick a note")];
+    };
+    let mut nodes = Vec::new();
+    if !app.narrow() {
+        nodes.push(
+            ui::text(note.title.clone())
+                .key("title")
+                .tone("accent")
+                .into(),
+        );
+    }
+    if app.links_open {
+        nodes.push(links(note));
+    }
+    nodes.push(match &note.error {
+        Some(err) => ui::text(err.clone()).key("doc").tone("error").into(),
+        None => document(note),
+    });
+    nodes
+}
+
+fn links(note: &Note) -> Node<Msg> {
+    if note.links.is_empty() {
+        return muted("links", "No links");
+    }
+    let rows = note.links.iter().enumerate().map(|(i, link)| {
+        let row = ui::item(link.label.clone()).key(row_key((i, link.target.as_str())));
+        match &link.path {
+            Some(path) => row.detail(path.clone()).on_select(open_note(path)),
+            None => row.detail("missing").disabled(true),
+        }
+    });
+    ui::list().key("links").children(rows).into()
+}
+
+fn document(note: &Note) -> Node<Msg> {
+    let marks = note
+        .marks
+        .iter()
+        .map(|m| ui::span(m.clone()).style("link"))
+        .collect::<Vec<_>>();
+    ui::md(note.source.clone()).key("doc").marks(marks).into()
+}
+
+fn dock(app: &App) -> Node<Msg> {
+    let mut items: Vec<Node<Msg>> = Vec::new();
+    if app.screen == Screen::Note || !app.dir.is_empty() || !app.query.is_empty() {
+        items.push(button("back", "Back", Msg::Back));
+    }
+    if app.narrow() && app.screen == Screen::Note {
+        items.push(button("files", "Files", Msg::Files));
+    }
+    let links_shown = app.screen == Screen::Note || !app.narrow();
+    if let Some(note) = app
+        .note
+        .as_ref()
+        .filter(|n| n.error.is_none() && links_shown)
+    {
+        let label = format!("Links {}", note.links.len());
+        let toggle = ui::button(label)
+            .key("links")
+            .on(app.links_open)
+            .on_click(Msg::ToggleLinks);
+        items.push(toggle.into());
+    }
+    if !app.query.is_empty() {
+        items.push(quiet("clear", "×", Msg::ClearSearch));
+    }
+    items.push(ui::spacer().key("gap").size("none").grow(1.0).into());
+    items.push(quiet("quit", "Quit", Msg::Quit));
+    ui::col()
+        .child(ui::row().key("bar").gap("sm").children(items))
+        .child(search(app))
+        .into()
+}
+
+fn quiet(key: &str, label: &str, msg: Msg) -> Node<Msg> {
+    ui::button(label)
+        .key(key)
+        .variant("quiet")
+        .on_click(msg)
+        .into()
+}
+
+fn button(key: &str, label: &str, msg: Msg) -> Node<Msg> {
+    ui::button(label).key(key).on_click(msg).into()
+}
+
+fn search(app: &App) -> Node<Msg> {
+    ui::input()
+        .key("search")
+        .text(app.query.clone())
+        .cursor(app.query.encode_utf16().count())
+        .placeholder("Search notes")
+        .clear(true)
+        .on_action("clear", Msg::ClearSearch)
+        .on_focus(Msg::FocusSearch)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::NoteLink;
+    use crate::vault::Vault;
+    use std::path::PathBuf;
+
+    fn app(cols: u32) -> App {
+        let paths = ["b.md", "a/x.md", "a/y.md", "c/z.md"].map(String::from);
+        let mut app = App::new(Vault::from_paths(
+            PathBuf::from("/notes/brain"),
+            paths.to_vec(),
+        ));
+        app.cols = cols;
+        app.cell_w = 8.0;
+        app
+    }
+
+    fn key(node: &Node<Msg>) -> &str {
+        node.props()
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    }
+
+    fn find<'a>(node: &'a Node<Msg>, k: &str) -> Option<&'a Node<Msg>> {
+        if key(node) == k {
+            return Some(node);
+        }
+        node.child_nodes().iter().find_map(|c| find(c, k))
+    }
+
+    fn regions(app: &App) -> (Node<Msg>, Node<Msg>) {
+        let v = view(app);
+        let [main, dock, _] = v.regions();
+        (main.cloned().expect("main"), dock.cloned().expect("dock"))
+    }
+
+    fn bar(dock: &Node<Msg>) -> &Node<Msg> {
+        dock.child_nodes()
+            .iter()
+            .find(|n| key(n) == "bar")
+            .expect("bar")
+    }
+
+    fn labels(list: &Node<Msg>) -> Vec<String> {
+        list.child_nodes()
+            .iter()
+            .map(|n| n.props()["label"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    fn with_note(mut app: App) -> App {
+        app.screen = Screen::Note;
+        app.note = Some(Note {
+            path: "a/x.md".into(),
+            title: "x".into(),
+            source: "see [[y]] and [[gone]]".into(),
+            marks: vec!["[[y]]".into(), "[[gone]]".into()],
+            links: vec![
+                NoteLink {
+                    label: "y".into(),
+                    target: "y".into(),
+                    path: Some("a/y.md".into()),
+                },
+                NoteLink {
+                    label: "gone".into(),
+                    target: "gone".into(),
+                    path: None,
+                },
+            ],
+            error: None,
+        });
+        app
+    }
+
+    #[test]
+    fn root_list_has_head_search_and_dirs_before_notes() {
+        let (main, dock) = regions(&app(40));
+        assert_eq!(main.kind(), "col");
+        assert_eq!(key(&main.child_nodes()[0]), "head");
+        let top: Vec<&str> = dock.child_nodes().iter().map(key).collect();
+        assert_eq!(top, ["bar", "search"]);
+        assert_eq!(dock.child_nodes()[1].kind(), "input");
+        let strip = bar(&dock);
+        assert_eq!(strip.kind(), "row");
+        let buttons: Vec<&str> = strip.child_nodes().iter().map(key).collect();
+        assert_eq!(buttons, ["gap", "quit"]);
+        let list = find(&main, "list").expect("list");
+        assert_eq!(list.kind(), "list");
+        assert_eq!(labels(list), ["a/", "c/", "b.md"]);
+        let keys: Vec<&str> = list.child_nodes().iter().map(key).collect();
+        assert!(keys.iter().all(|k| k.len() == 17 && k.starts_with('n')));
+        assert_eq!(keys.len(), 3);
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+    }
+
+    fn row<'a>(list: &'a Node<Msg>, label: &str) -> &'a Node<Msg> {
+        list.child_nodes()
+            .iter()
+            .find(|n| n.props()["label"] == label)
+            .expect("row")
+    }
+
+    #[test]
+    fn note_row_key_follows_the_path_not_the_position() {
+        let mut a = app(40);
+        a.dir = "a".into();
+        let (main, _) = regions(&a);
+        let folder = key(row(find(&main, "list").expect("list"), "y.md")).to_owned();
+        a.dir.clear();
+        a.query = "y".into();
+        let (main, dock) = regions(&a);
+        let results = find(&main, "list").expect("list");
+        assert_eq!(key(row(results, "y")), folder);
+        let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
+        assert_eq!(buttons, ["back", "clear", "gap", "quit"]);
+    }
+
+    #[test]
+    fn subdir_list_starts_with_up() {
+        let mut a = app(40);
+        a.dir = "a".into();
+        let (main, dock) = regions(&a);
+        let list = find(&main, "list").expect("list");
+        assert_eq!(labels(list), ["..", "x.md", "y.md"]);
+        assert!(find(bar(&dock), "back").is_some());
+    }
+
+    #[test]
+    fn search_replaces_folder_rows() {
+        let mut a = app(40);
+        a.query = "z".into();
+        let (main, _) = regions(&a);
+        let list = find(&main, "list").expect("list");
+        assert_eq!(list.kind(), "list");
+        assert_eq!(labels(list), ["z"]);
+        assert_eq!(list.child_nodes()[0].props()["detail"], "c");
+        a.query = "qqq".into();
+        let (main, _) = regions(&a);
+        let none = find(&main, "list").expect("list");
+        assert_eq!(none.kind(), "text");
+    }
+
+    #[test]
+    fn narrow_note_shows_marked_md_and_files() {
+        let a = with_note(app(40));
+        let (main, dock) = regions(&a);
+        let doc = find(&main, "doc").expect("doc");
+        assert_eq!(doc.kind(), "md");
+        assert_eq!(doc.props()["marks"].as_array().map(Vec::len), Some(2));
+        let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
+        assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
+        assert!(find(&main, "list").is_none());
+    }
+
+    #[test]
+    fn wide_note_shows_both_columns_without_files() {
+        let a = with_note(app(200));
+        let (main, dock) = regions(&a);
+        assert_eq!(key(&main.child_nodes()[0]), "head");
+        assert!(find(&main, "side").and_then(|s| find(s, "list")).is_some());
+        assert!(find(&main, "pane").and_then(|p| find(p, "doc")).is_some());
+        assert_eq!(main.child_nodes()[0].props()["text"], "brain");
+        let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
+        assert_eq!(buttons, ["back", "links", "gap", "quit"]);
+    }
+
+    #[test]
+    fn narrow_list_screen_hides_links_of_the_open_note() {
+        let mut a = with_note(app(40));
+        a.screen = Screen::List;
+        let (_, dock) = regions(&a);
+        assert!(find(bar(&dock), "links").is_none());
+        a.cols = 200;
+        let (_, dock) = regions(&a);
+        assert!(find(bar(&dock), "links").is_some());
+    }
+
+    #[test]
+    fn open_links_come_before_md_and_missing_is_disabled() {
+        let mut a = with_note(app(40));
+        a.links_open = true;
+        let (main, _) = regions(&a);
+        let kinds: Vec<&str> = main.child_nodes().iter().map(Node::kind).collect();
+        assert_eq!(kinds, ["text", "list", "md"]);
+        let links = &main.child_nodes()[1];
+        assert_eq!(links.child_nodes()[1].props()["disabled"], true);
+        assert!(links.child_nodes()[0].props().get("disabled").is_none());
+    }
+
+    #[test]
+    fn dock_buttons_use_the_default_size() {
+        let mut searching = app(40);
+        searching.query = "x".into();
+        for app in [with_note(app(40)), with_note(app(120)), searching] {
+            let (_, dock) = regions(&app);
+            let buttons: Vec<_> = bar(&dock)
+                .child_nodes()
+                .iter()
+                .filter(|n| n.kind() == "button")
+                .collect();
+            assert!(buttons.len() >= 3);
+            assert!(buttons.iter().all(|n| n.props().get("size").is_none()));
+        }
+    }
+}

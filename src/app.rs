@@ -1,0 +1,529 @@
+use tern_sdk::Key;
+
+use crate::links;
+use crate::search;
+use crate::vault::{self, Vault};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    OpenDir(String),
+    OpenNote(String),
+    Up,
+    Back,
+    Files,
+    ToggleLinks,
+    ClearSearch,
+    FocusSearch,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    List,
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Nothing,
+    Redraw,
+    Top,
+    Focus,
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteLink {
+    pub label: String,
+    pub target: String,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub path: String,
+    pub title: String,
+    pub source: String,
+    pub marks: Vec<String>,
+    pub links: Vec<NoteLink>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct App {
+    pub vault: Vault,
+    pub dir: String,
+    pub query: String,
+    pub screen: Screen,
+    pub note: Option<Note>,
+    pub history: Vec<String>,
+    pub links_open: bool,
+    pub cols: u32,
+    pub cell_w: f64,
+}
+
+pub const NARROW_PX: f64 = 600.0;
+pub const DEFAULT_CELL_W: f64 = 8.0;
+
+impl App {
+    pub fn new(vault: Vault) -> App {
+        App {
+            vault,
+            dir: String::new(),
+            query: String::new(),
+            screen: Screen::List,
+            note: None,
+            history: Vec::new(),
+            links_open: false,
+            cols: 80,
+            cell_w: DEFAULT_CELL_W,
+        }
+    }
+
+    pub fn narrow(&self) -> bool {
+        f64::from(self.cols) * self.cell_w < NARROW_PX
+    }
+
+    pub fn resize(&mut self, cols: u32, cell_w: Option<f64>) {
+        self.cols = cols;
+        if let Some(w) = cell_w.filter(|w| *w > 0.0) {
+            self.cell_w = w;
+        }
+    }
+
+    pub fn results(&self) -> Vec<&str> {
+        search::rank(&self.vault, &self.query)
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Effect {
+        match msg {
+            Msg::OpenDir(dir) => {
+                self.dir = dir;
+                self.screen = Screen::List;
+                Effect::Top
+            }
+            Msg::OpenNote(path) => {
+                self.remember_current(&path);
+                self.load(&path);
+                Effect::Top
+            }
+            Msg::Up => self.up(),
+            Msg::Back => self.back(),
+            Msg::Files => {
+                self.screen = Screen::List;
+                Effect::Top
+            }
+            Msg::ToggleLinks => {
+                self.links_open = !self.links_open;
+                if self.links_open {
+                    Effect::Top
+                } else {
+                    Effect::Redraw
+                }
+            }
+            Msg::ClearSearch => {
+                self.query.clear();
+                Effect::Top
+            }
+            Msg::FocusSearch => Effect::Focus,
+            Msg::Quit => Effect::Quit,
+        }
+    }
+
+    pub fn key(&mut self, key: &Key) -> Effect {
+        if key.is("ctrl+c") || key.is("ctrl+d") {
+            return Effect::Quit;
+        }
+        if key.is("escape") {
+            return self.escape();
+        }
+        if key.is("backspace") {
+            return self.pop_char();
+        }
+        if key.is("enter") {
+            return self.open_first();
+        }
+        if key.name == "paste" {
+            let text = key
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ");
+            return self.type_text(&text);
+        }
+        match key.typed() {
+            Some(text) => self.type_text(text),
+            None => Effect::Nothing,
+        }
+    }
+
+    fn remember_current(&mut self, next: &str) {
+        if let Some(note) = &self.note
+            && note.path != next
+        {
+            self.history.push(note.path.clone());
+        }
+    }
+
+    fn load(&mut self, path: &str) {
+        let note = match self.vault.read(path) {
+            Ok(text) => self.parse(path, &text),
+            Err(err) => failed(path, &err),
+        };
+        self.note = Some(note);
+        self.dir = vault::parent(path).to_string();
+        self.screen = Screen::Note;
+        self.links_open = false;
+        self.query.clear();
+    }
+
+    fn parse(&self, path: &str, text: &str) -> Note {
+        let body = links::body(text);
+        let rewritten = links::rewrite(body);
+        let links = links::scan(body)
+            .into_iter()
+            .map(|link| NoteLink {
+                path: links::resolve(&self.vault, path, &link.target),
+                label: link.label,
+                target: link.target,
+            })
+            .collect();
+        Note {
+            path: path.to_string(),
+            title: heading(body).unwrap_or_else(|| stem(path).to_string()),
+            source: rewritten.source,
+            marks: rewritten.marks,
+            links,
+            error: None,
+        }
+    }
+
+    fn up(&mut self) -> Effect {
+        if self.dir.is_empty() {
+            return Effect::Nothing;
+        }
+        self.dir = vault::parent(&self.dir).to_string();
+        self.screen = Screen::List;
+        Effect::Top
+    }
+
+    fn back(&mut self) -> Effect {
+        match self.screen {
+            Screen::Note => {
+                match self.history.pop() {
+                    Some(path) => self.load(&path),
+                    None => {
+                        self.screen = Screen::List;
+                        self.note = None;
+                    }
+                }
+                Effect::Top
+            }
+            Screen::List if !self.query.is_empty() => {
+                self.query.clear();
+                Effect::Top
+            }
+            Screen::List => self.up(),
+        }
+    }
+
+    fn escape(&mut self) -> Effect {
+        if self.query.is_empty() {
+            return self.back();
+        }
+        self.query.clear();
+        Effect::Top
+    }
+
+    fn pop_char(&mut self) -> Effect {
+        match self.query.pop() {
+            Some(_) => Effect::Top,
+            None => Effect::Nothing,
+        }
+    }
+
+    fn open_first(&mut self) -> Effect {
+        let first = self.results().first().map(|path| path.to_string());
+        match first {
+            Some(path) => self.update(Msg::OpenNote(path)),
+            None => Effect::Nothing,
+        }
+    }
+
+    fn type_text(&mut self, text: &str) -> Effect {
+        if text.is_empty() {
+            return Effect::Nothing;
+        }
+        self.query.push_str(text);
+        self.screen = Screen::List;
+        Effect::Top
+    }
+}
+
+fn failed(path: &str, err: &std::io::Error) -> Note {
+    Note {
+        path: path.to_string(),
+        title: vault::name(path).to_string(),
+        source: String::new(),
+        marks: Vec::new(),
+        links: Vec::new(),
+        error: Some(err.to_string()),
+    }
+}
+
+fn stem(path: &str) -> &str {
+    let name = vault::name(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+fn heading(body: &str) -> Option<String> {
+    let mut fence: Option<char> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            continue;
+        }
+        if let Some(mark) = fence_char(trimmed) {
+            fence = match fence {
+                None => Some(mark),
+                Some(open) if open == mark => None,
+                other => other,
+            };
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let title = without_closing_hashes(rest.trim());
+            if !title.is_empty() {
+                return Some(title.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn without_closing_hashes(title: &str) -> &str {
+    let stripped = title.trim_end_matches('#');
+    if stripped.is_empty() || stripped.ends_with(' ') {
+        stripped.trim_end()
+    } else {
+        title
+    }
+}
+
+fn fence_char(line: &str) -> Option<char> {
+    ["```", "~~~"]
+        .into_iter()
+        .find(|fence| line.starts_with(fence))
+        .and_then(|fence| fence.chars().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(paths: &[&str]) -> App {
+        App::new(Vault::from_paths(
+            "/nonexistent/rbook-test-root",
+            paths.iter().copied(),
+        ))
+    }
+
+    fn typed(text: &str) -> Key {
+        Key {
+            text: Some(text.to_string()),
+            ..Key::named(text)
+        }
+    }
+
+    #[test]
+    fn back_walks_history_then_returns_to_the_list() {
+        let mut app = app(&["a.md", "b.md", "c.md"]);
+        app.update(Msg::OpenNote("a.md".into()));
+        app.update(Msg::OpenNote("b.md".into()));
+        app.update(Msg::OpenNote("c.md".into()));
+        assert_eq!(app.history, ["a.md", "b.md"]);
+        assert_eq!(app.update(Msg::Back), Effect::Top);
+        assert_eq!(app.note.as_ref().map(|n| n.path.as_str()), Some("b.md"));
+        assert_eq!(app.update(Msg::Back), Effect::Top);
+        assert_eq!(app.note.as_ref().map(|n| n.path.as_str()), Some("a.md"));
+        assert!(app.history.is_empty());
+        assert_eq!(app.update(Msg::Back), Effect::Top);
+        assert_eq!(app.screen, Screen::List);
+        assert!(app.note.is_none());
+    }
+
+    #[test]
+    fn back_on_root_list_without_query_does_nothing() {
+        let mut app = app(&["a.md"]);
+        assert_eq!(app.update(Msg::Back), Effect::Nothing);
+        assert_eq!(app.key(&Key::named("escape")), Effect::Nothing);
+    }
+
+    #[test]
+    fn back_on_a_sub_list_goes_up() {
+        let mut app = app(&["x/y/a.md"]);
+        app.update(Msg::OpenDir("x/y".into()));
+        assert_eq!(app.update(Msg::Back), Effect::Top);
+        assert_eq!(app.dir, "x");
+        assert_eq!(app.update(Msg::Up), Effect::Top);
+        assert_eq!(app.dir, "");
+        assert_eq!(app.update(Msg::Up), Effect::Nothing);
+    }
+
+    #[test]
+    fn back_returns_to_the_last_note_after_leaving_its_screen() {
+        let mut app = app(&["a.md", "b.md", "c.md"]);
+        app.update(Msg::OpenNote("a.md".into()));
+        app.update(Msg::Files);
+        app.update(Msg::OpenNote("b.md".into()));
+        app.key(&typed("c"));
+        assert_eq!(app.screen, Screen::List);
+        app.key(&Key::named("enter"));
+        assert_eq!(app.note.as_ref().map(|n| n.path.as_str()), Some("c.md"));
+        assert_eq!(app.history, ["a.md", "b.md"]);
+        app.update(Msg::Back);
+        app.update(Msg::Back);
+        assert_eq!(app.note.as_ref().map(|n| n.path.as_str()), Some("a.md"));
+        assert_eq!(app.screen, Screen::Note);
+        assert_eq!(app.update(Msg::Back), Effect::Top);
+        assert_eq!(app.screen, Screen::List);
+        assert!(app.note.is_none());
+    }
+
+    #[test]
+    fn opening_the_same_note_twice_pushes_nothing() {
+        let mut app = app(&["a.md"]);
+        app.update(Msg::OpenNote("a.md".into()));
+        app.update(Msg::OpenNote("a.md".into()));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn failed_read_shows_an_error_note() {
+        let mut app = app(&["dir/a.md"]);
+        app.query = "zz".into();
+        assert_eq!(app.update(Msg::OpenNote("dir/a.md".into())), Effect::Top);
+        let note = app.note.as_ref().expect("note");
+        assert!(note.error.is_some());
+        assert_eq!(note.title, "a.md");
+        assert!(note.source.is_empty());
+        assert_eq!(app.screen, Screen::Note);
+        assert_eq!(app.dir, "dir");
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn successful_read_parses_title_body_and_links() {
+        let root = std::env::temp_dir().join(format!("rbook-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::write(
+            root.join("n.md"),
+            "---\ntitle: x\n---\n```\n# not this\n```\n# Hello\nSee [[Other]].\n",
+        )
+        .expect("write note");
+        let mut app = App::new(Vault::from_paths(&root, ["n.md", "Other.md"]));
+        app.update(Msg::OpenNote("n.md".into()));
+        let _ = std::fs::remove_dir_all(&root);
+        let note = app.note.as_ref().expect("note");
+        assert_eq!(note.error, None);
+        assert_eq!(note.title, "Hello");
+        assert!(!note.source.contains("title: x"));
+        assert_eq!(note.marks, ["[[Other]]"]);
+        assert_eq!(note.links.len(), 1);
+        assert_eq!(note.links[0].path.as_deref(), Some("Other.md"));
+    }
+
+    #[test]
+    fn typing_builds_the_query_and_shows_the_list() {
+        let mut app = app(&["alpha.md", "beta.md"]);
+        app.update(Msg::OpenNote("alpha.md".into()));
+        assert_eq!(app.key(&typed("b")), Effect::Top);
+        assert_eq!(app.key(&typed("e")), Effect::Top);
+        assert_eq!(app.query, "be");
+        assert_eq!(app.screen, Screen::List);
+        assert_eq!(app.key(&Key::named("backspace")), Effect::Top);
+        assert_eq!(app.query, "b");
+        assert_eq!(app.key(&Key::named("escape")), Effect::Top);
+        assert!(app.query.is_empty());
+        assert_eq!(app.key(&Key::named("backspace")), Effect::Nothing);
+        app.query = "x".into();
+        assert_eq!(app.update(Msg::ClearSearch), Effect::Top);
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn ctrl_typed_keys_are_not_text() {
+        let mut app = app(&["a.md"]);
+        let key = Key {
+            ctrl: true,
+            ..typed("c")
+        };
+        assert_eq!(app.key(&key), Effect::Quit);
+        let key = Key {
+            alt: true,
+            ..typed("x")
+        };
+        assert_eq!(app.key(&key), Effect::Nothing);
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn paste_turns_newlines_into_spaces() {
+        let mut app = app(&["a.md"]);
+        let key = Key {
+            text: Some("a\nb".into()),
+            ..Key::named("paste")
+        };
+        assert_eq!(app.key(&key), Effect::Top);
+        assert_eq!(app.query, "a b");
+    }
+
+    #[test]
+    fn enter_opens_the_first_result() {
+        let mut app = app(&["alpha.md", "beta.md"]);
+        assert_eq!(app.key(&Key::named("enter")), Effect::Nothing);
+        app.key(&typed("b"));
+        app.key(&typed("e"));
+        app.key(&typed("t"));
+        assert_eq!(app.key(&Key::named("enter")), Effect::Top);
+        assert_eq!(app.note.as_ref().map(|n| n.path.as_str()), Some("beta.md"));
+        assert_eq!(app.screen, Screen::Note);
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn narrow_depends_on_pixel_width() {
+        let mut app = app(&[]);
+        app.resize(74, Some(8.0));
+        assert!(app.narrow());
+        app.resize(75, Some(8.0));
+        assert!(!app.narrow());
+        app.resize(100, None);
+        assert_eq!(app.cell_w, DEFAULT_CELL_W);
+        app.resize(100, Some(0.0));
+        assert_eq!(app.cell_w, DEFAULT_CELL_W);
+    }
+
+    #[test]
+    fn toggle_links_reveals_top_only_when_opening() {
+        let mut app = app(&["a.md"]);
+        assert_eq!(app.update(Msg::ToggleLinks), Effect::Top);
+        assert!(app.links_open);
+        assert_eq!(app.update(Msg::ToggleLinks), Effect::Redraw);
+        app.update(Msg::ToggleLinks);
+        app.update(Msg::OpenNote("a.md".into()));
+        assert!(!app.links_open);
+    }
+}
