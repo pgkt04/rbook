@@ -397,9 +397,11 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
-        if layout == Layout::Row {
-            session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
-        }
+        let (name, css) = match layout {
+            Layout::Split => ("split", view::SPLIT_STYLE),
+            Layout::Row => ("side", view::STICKY_STYLE),
+        };
+        session.stylesheet(sf, name, Some(css))?;
     }
     session.render(sf, view::view(app, layout))?;
     session.focus(sf, Some(view::SEARCH))?;

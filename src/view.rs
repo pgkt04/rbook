@@ -14,6 +14,7 @@ pub const LIST_BASIS: f64 = 0.25;
 pub const LIST_MAX_CH: f64 = 32.0;
 
 const SIDE: &str = "rbook.side";
+const SPLIT: &str = "rbook.split";
 const LIST: &str = "rbook.list";
 const HITS: &str = "rbook.hits";
 const HITS_BASIS: f64 = 0.45;
@@ -27,6 +28,13 @@ pub const STICKY_STYLE: &str = r#"
 }
 [data-role="rbook.side"] :is([data-role="rbook.list"], [data-role="rbook.hits"]) {
   max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
+}
+"#;
+
+// Without this the split is as tall as the note, so main scrolls both panes together.
+pub const SPLIT_STYLE: &str = r#"
+[data-role="rbook.split"] {
+  min-height: 0;
 }
 "#;
 
@@ -88,6 +96,7 @@ fn main(app: &App, layout: Layout) -> Node<Msg> {
             Layout::Split => col.child(
                 ui::split()
                     .key("split")
+                    .role(SPLIT)
                     .grow(1.0)
                     .sizes(vec![basis, 1.0 - basis])
                     .child(list)
