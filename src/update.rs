@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
@@ -18,6 +18,7 @@ const OFF_VAR: &str = "RBOOK_NO_UPDATE_CHECK";
 const SUMS: &str = "SHA256SUMS";
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const TRAILER: &str = "\n%{http_code} %{redirect_url}";
+const BAR_WIDTH: u64 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version {
@@ -48,6 +49,27 @@ struct Reply {
     body: Vec<u8>,
 }
 
+struct Progress {
+    total: Option<u64>,
+    line: String,
+}
+
+impl Progress {
+    fn show(&mut self, done: usize) {
+        let line = progress_line(done as u64, self.total);
+        if line != self.line {
+            eprint!("\r{line}\x1b[K");
+            self.line = line;
+        }
+    }
+
+    fn finish(&self) {
+        if !self.line.is_empty() {
+            eprintln!();
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let base = releases();
     let tag = latest(&base)?;
@@ -63,11 +85,19 @@ pub fn run() -> Result<(), String> {
             env::consts::ARCH
         )
     };
-    let sums = download(&format!("{base}/download/{tag}/{SUMS}"))?
+    let sums = download(&format!("{base}/download/{tag}/{SUMS}"), None)?
         .ok_or_else(|| format!("release {tag} has no {SUMS} file"))?;
     let sums = String::from_utf8_lossy(&sums);
     let expected = checksum(&sums, &asset).ok_or_else(missing)?;
-    let binary = download(&format!("{base}/download/{tag}/{asset}"))?.ok_or_else(missing)?;
+    let url = format!("{base}/download/{tag}/{asset}");
+    let progress = io::stderr().is_terminal().then(|| {
+        eprintln!("downloading {asset} {tag}");
+        Progress {
+            total: size(&url),
+            line: String::new(),
+        }
+    });
+    let binary = download(&url, progress)?.ok_or_else(missing)?;
     let actual = sha256(&binary);
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(format!(
@@ -214,22 +244,50 @@ fn reap(mut child: Child) {
     });
 }
 
-fn fetch(url: &str, follow: bool) -> Result<Reply, String> {
-    let out = curl(url, follow, "300")
-        .output()
+fn fetch(url: &str, follow: bool, mut progress: Option<Progress>) -> Result<Reply, String> {
+    let mut child = curl(url, follow, "300")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => "rbook update needs curl, which is not installed".to_owned(),
             _ => format!("cannot run curl: {err}"),
         })?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
+    let mut stdout = child.stdout.take().expect("curl's stdout is piped");
+    let mut out = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    let read = loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if let Some(progress) = &mut progress {
+                    progress.show(out.len());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => break Err(err),
+        }
+    };
+    drop(stdout);
+    if let Some(progress) = &progress {
+        progress.finish();
+    }
+    let mut why = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut why);
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("cannot run curl: {err}"))?;
+    read.map_err(|err| format!("cannot read from curl: {err}"))?;
+    if !status.success() {
         return Err(format!(
             "cannot reach {url}; are you offline? ({})",
             why.trim()
         ));
     }
-    let reply =
-        parse_reply(out.stdout).ok_or_else(|| format!("curl gave no HTTP status for {url}"))?;
+    let reply = parse_reply(out).ok_or_else(|| format!("curl gave no HTTP status for {url}"))?;
     if matches!(reply.status, 403 | 429) {
         return Err(format!(
             "the release server is rate limiting this address (HTTP {} from {url}); try again later",
@@ -241,7 +299,7 @@ fn fetch(url: &str, follow: bool) -> Result<Reply, String> {
 
 fn latest(base: &str) -> Result<String, String> {
     let url = format!("{base}/latest");
-    let reply = fetch(&url, false)?;
+    let reply = fetch(&url, false, None)?;
     match tag(&reply.redirect) {
         Some(tag) => Ok(tag.to_owned()),
         None if reply.redirect.is_empty() => Err(format!("{url} answered HTTP {}", reply.status)),
@@ -249,12 +307,58 @@ fn latest(base: &str) -> Result<String, String> {
     }
 }
 
-fn download(url: &str) -> Result<Option<Vec<u8>>, String> {
-    let reply = fetch(url, true)?;
+fn download(url: &str, progress: Option<Progress>) -> Result<Option<Vec<u8>>, String> {
+    let reply = fetch(url, true, progress)?;
     match reply.status {
         200 => Ok(Some(reply.body)),
         404 => Ok(None),
         status => Err(format!("{url} answered HTTP {status}")),
+    }
+}
+
+fn size(url: &str) -> Option<u64> {
+    let out = curl(url, true, "30")
+        .arg("--head")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| content_length(&String::from_utf8_lossy(&out.stdout)))?
+}
+
+fn content_length(headers: &str) -> Option<u64> {
+    let mut ok = false;
+    let mut length = None;
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            ok = line.split_whitespace().nth(1) == Some("200");
+            length = None;
+        } else if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok();
+        }
+    }
+    length.filter(|_| ok)
+}
+
+fn progress_line(done: u64, total: Option<u64>) -> String {
+    let mb = |bytes: u64| bytes as f64 / 1_000_000.0;
+    match total.filter(|&total| total > 0) {
+        Some(total) => {
+            let done = done.min(total);
+            let filled = done * BAR_WIDTH / total;
+            format!(
+                "[{}{}] {:>3}%  {:.1}/{:.1} MB",
+                "█".repeat(filled as usize),
+                "░".repeat((BAR_WIDTH - filled) as usize),
+                done * 100 / total,
+                mb(done),
+                mb(total)
+            )
+        }
+        None => format!("{:.1} MB", mb(done)),
     }
 }
 
@@ -301,6 +405,31 @@ mod tests {
 
     fn version(text: &str) -> Version {
         Version::parse(text).expect(text)
+    }
+
+    #[test]
+    fn size_comes_from_the_last_hop_of_a_redirect() {
+        let head = "HTTP/2 302 \r\nlocation: https://cdn.example/x\r\ncontent-length: 0\r\n\r\n\
+                    HTTP/2 200 \r\nContent-Length: 2659808\r\n\r\n\n200 ";
+        assert_eq!(content_length(head), Some(2_659_808));
+        assert_eq!(
+            content_length("HTTP/2 404 \r\ncontent-length: 9\r\n\r\n"),
+            None
+        );
+        assert_eq!(content_length("HTTP/2 200 \r\n\r\n"), None);
+    }
+
+    #[test]
+    fn progress_bar_fills_with_the_download_and_stops_at_full() {
+        let half = progress_line(1_300_000, Some(2_600_000));
+        assert!(
+            half.contains(" 50%") && half.contains("1.3/2.6 MB"),
+            "{half}"
+        );
+        assert_eq!(half.matches('█').count() as u64, BAR_WIDTH / 2);
+        let over = progress_line(2_600_035, Some(2_600_000));
+        assert!(over.contains("100%") && !over.contains('░'), "{over}");
+        assert_eq!(progress_line(1_500_000, None), "1.5 MB");
     }
 
     #[test]
