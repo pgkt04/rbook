@@ -58,6 +58,7 @@ pub struct App {
     pub note: Option<Note>,
     pub history: Vec<String>,
     pub links_open: bool,
+    pub newer: Option<String>,
     pub cols: u32,
     pub cell_w: f64,
 }
@@ -75,6 +76,7 @@ impl App {
             note: None,
             history: Vec::new(),
             links_open: false,
+            newer: None,
             cols: 80,
             cell_w: DEFAULT_CELL_W,
         }

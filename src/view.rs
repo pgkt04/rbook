@@ -16,7 +16,11 @@ pub fn view(app: &App) -> View<Msg> {
 }
 
 fn main(app: &App) -> Node<Msg> {
-    let col = ui::col().child(head(app));
+    let mut col = ui::col().child(head(app));
+    if let Some(version) = &app.newer {
+        let notice = format!("rbook {version} is available: run `rbook update`");
+        col = col.child(muted("update", notice));
+    }
     if app.narrow() {
         match app.screen {
             Screen::List => col.child(list_body(app)),
@@ -342,6 +346,18 @@ mod tests {
         assert!(keys.iter().all(|k| k.len() == 17 && k.starts_with('n')));
         assert_eq!(keys.len(), 3);
         assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+    }
+
+    #[test]
+    fn newer_release_is_announced_under_the_head() {
+        let mut app = app(40);
+        assert!(find(&regions(&app).0, "update").is_none());
+        app.newer = Some("9.9.9".into());
+        let (main, _) = regions(&app);
+        let top: Vec<&str> = main.child_nodes().iter().map(key).take(2).collect();
+        assert_eq!(top, ["head", "update"]);
+        let text = main.child_nodes()[1].props()["text"].as_str().unwrap_or("");
+        assert!(text.contains("9.9.9") && text.contains("rbook update"));
     }
 
     fn row<'a>(list: &'a Node<Msg>, label: &str) -> &'a Node<Msg> {

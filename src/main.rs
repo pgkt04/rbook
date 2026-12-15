@@ -2,6 +2,7 @@ mod app;
 mod links;
 mod plain;
 mod search;
+mod update;
 mod vault;
 mod view;
 
@@ -9,7 +10,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
@@ -20,7 +21,12 @@ use crate::app::{App, Effect, Msg};
 use crate::vault::Vault;
 
 const USAGE: &str = "usage: rbook [--plain] [DIR] [NOTE]
-  --plain  print note paths (or NOTE) as plain text";
+       rbook update
+  --plain  print note paths (or NOTE) as plain text
+  update   replace this binary with the latest release
+           (to open a folder named update: rbook ./update)
+rbook looks for a new release at most once a day and says when there is one;
+set RBOOK_NO_UPDATE_CHECK=1 to turn that off";
 const MAX_REOPENS: u32 = 3;
 const EIO: i32 = 5;
 
@@ -32,6 +38,7 @@ enum Stop {
 enum Args {
     Help,
     Version,
+    Update,
     Run {
         dir: Option<PathBuf>,
         note: Option<PathBuf>,
@@ -46,12 +53,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Ok(Args::Version) => {
-            println!("rbook {}", env!("CARGO_PKG_VERSION"));
+            println!("rbook {}", update::CURRENT);
             return Ok(());
         }
+        Ok(Args::Update) => self_update(),
         Ok(Args::Run { dir, note, plain }) => (dir, note, plain),
         Err(err) => usage_error(&err),
     };
+    let newer = update::notice();
     let Some((root, note)) = locate(dir, note)? else {
         usage_error("can't pass NOTE when DIR is a markdown file");
     };
@@ -79,18 +88,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let session = if plain {
         None
     } else {
-        let options = Options::new()
-            .app("rbook")
-            .version(env!("CARGO_PKG_VERSION"));
+        let options = Options::new().app("rbook").version(update::CURRENT);
         Session::<Msg>::connect(options)?
     };
     let Some(session) = session else {
-        return match plain::run(&mut io::stdout().lock(), &vault, note.as_deref()) {
+        let printed = plain::run(&mut io::stdout().lock(), &vault, note.as_deref());
+        if let Some(version) = newer.filter(|_| io::stderr().is_terminal()) {
+            eprintln!("rbook: version {version} is available, run `rbook update`");
+        }
+        return match printed {
             Err(err) if err.kind() != io::ErrorKind::BrokenPipe => Err(err.into()),
             _ => Ok(()),
         };
     };
     let mut app = App::new(vault);
+    app.newer = newer;
     if let Some(path) = note {
         app.update(Msg::OpenNote(path));
     }
@@ -100,6 +112,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn usage_error(message: &str) -> ! {
     eprintln!("rbook: {message}\n{USAGE}");
     process::exit(2);
+}
+
+fn self_update() -> ! {
+    if Path::new("update").exists() {
+        eprintln!("rbook: updating rbook; to open ./update instead, run `rbook ./update`");
+    }
+    match update::run() {
+        Ok(()) => process::exit(0),
+        Err(err) => {
+            eprintln!("rbook: {err}");
+            process::exit(1);
+        }
+    }
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
@@ -115,6 +140,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> 
             }
             _ => positional.push(PathBuf::from(arg)),
         }
+    }
+    if positional
+        .first()
+        .is_some_and(|first| first.as_os_str() == "update")
+    {
+        if plain || positional.len() > 1 {
+            return Err(
+                "update takes no arguments (to open a folder named update: rbook ./update)"
+                    .to_string(),
+            );
+        }
+        return Ok(Args::Update);
     }
     if positional.len() > 2 {
         return Err("too many arguments".to_string());
@@ -312,5 +349,41 @@ fn apply(
             session.reveal(sf, view::TOP, RevealAt::Start)
         }
         Effect::Focus => session.focus(sf, Some(view::SEARCH)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn bare_update_is_the_command() {
+        assert!(matches!(parse(&["update"]), Ok(Args::Update)));
+    }
+
+    #[test]
+    fn a_folder_named_update_opens_by_path() {
+        for spelled in ["./update", "update/"] {
+            let Ok(Args::Run { dir, note, plain }) = parse(&[spelled]) else {
+                panic!("{spelled} should open a folder");
+            };
+            assert_eq!(dir, Some(PathBuf::from(spelled)));
+            assert_eq!(note, None);
+            assert!(!plain);
+        }
+        assert!(matches!(
+            parse(&["notes", "update"]),
+            Ok(Args::Run { note: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn update_rejects_extra_arguments() {
+        assert!(parse(&["update", "note.md"]).is_err());
+        assert!(parse(&["--plain", "update"]).is_err());
     }
 }
