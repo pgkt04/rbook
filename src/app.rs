@@ -11,6 +11,7 @@ pub enum Msg {
     Up,
     Back,
     Files,
+    Note,
     ToggleLinks,
     ClearSearch,
     FocusSearch,
@@ -114,6 +115,13 @@ impl App {
             Msg::Files => {
                 self.screen = Screen::List;
                 Effect::Top
+            }
+            Msg::Note => {
+                if self.note.is_none() {
+                    return Effect::Nothing;
+                }
+                self.screen = Screen::Note;
+                Effect::Redraw
             }
             Msg::ToggleLinks => {
                 self.links_open = !self.links_open;
@@ -402,6 +410,17 @@ mod tests {
         assert_eq!(app.update(Msg::Back), Effect::Top);
         assert_eq!(app.screen, Screen::List);
         assert!(app.note.is_none());
+    }
+
+    #[test]
+    fn note_shows_the_open_note_again_after_files() {
+        let mut app = app(&["a.md"]);
+        assert_eq!(app.update(Msg::Note), Effect::Nothing);
+        assert_eq!(app.screen, Screen::List);
+        app.update(Msg::OpenNote("a.md".into()));
+        app.update(Msg::Files);
+        assert_eq!(app.update(Msg::Note), Effect::Redraw);
+        assert_eq!(app.screen, Screen::Note);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use crate::vault::{self, Entry};
 pub const SEARCH: &str = "dock.search";
 pub const TOP: &str = "main.head";
 
-const LIST_BASIS: f64 = 0.25;
-const LIST_MAX_CH: f64 = 32.0;
+pub const LIST_BASIS: f64 = 0.25;
+pub const LIST_MAX_CH: f64 = 32.0;
 
 pub fn view(app: &App) -> View<Msg> {
     View::new().main(main(app)).dock(dock(app))
@@ -18,8 +18,7 @@ pub fn view(app: &App) -> View<Msg> {
 fn main(app: &App) -> Node<Msg> {
     let mut col = ui::col().child(head(app));
     if let Some(version) = &app.newer {
-        let notice = format!("rbook {version} is available: run `rbook update`");
-        col = col.child(muted("update", notice));
+        col = col.child(muted("update", notice(version)));
     }
     if app.narrow() {
         match app.screen {
@@ -70,7 +69,11 @@ fn root_name(app: &App) -> String {
         .unwrap_or_else(|| "rbook".to_owned())
 }
 
-fn breadcrumb(app: &App) -> String {
+pub fn notice(version: &str) -> String {
+    format!("rbook {version} is available: run `rbook update`")
+}
+
+pub fn breadcrumb(app: &App) -> String {
     let mut parts = vec![root_name(app)];
     parts.extend(
         app.dir
@@ -81,7 +84,7 @@ fn breadcrumb(app: &App) -> String {
     parts.join(" / ")
 }
 
-fn stem(path: &str) -> &str {
+pub fn stem(path: &str) -> &str {
     let name = vault::name(path);
     match name.rfind('.') {
         Some(at) if at > 0 => &name[..at],

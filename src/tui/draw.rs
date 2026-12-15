@@ -1,0 +1,321 @@
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use super::{ACCENT, Doc, ERROR, FOLDER, MUTED, Row, STRONG, Target, Tui, markdown, searching};
+use crate::app::{Note, NoteLink, Screen};
+use crate::{vault, view};
+
+const PROMPT: &str = "/ ";
+const DIVIDER: &str = "│";
+const HINT_GAP: &str = "  ";
+const FOCUSED: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+impl Tui {
+    pub(super) fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        self.app.resize(u32::from(area.width), None);
+        let (rest, hints) = cut_bottom(area, 1);
+        let (head, rest) = cut_top(rest, 1);
+        let (notice, rest) = cut_top(rest, u16::from(self.app.newer.is_some()));
+        let (body, search) = cut_bottom(rest, u16::from(self.typing));
+        let buf = frame.buffer_mut();
+        put(buf, head, 0, &self.head());
+        if let Some(version) = &self.app.newer {
+            put(buf, notice, 0, &Line::styled(view::notice(version), MUTED));
+        }
+        self.panes = super::Panes::default();
+        if self.app.narrow() {
+            self.panes.title = head;
+        }
+        self.body(buf, body);
+        if let Some(position) = self.position() {
+            let (_, corner) = cut_right(self.panes.title, columns(position.width() + 1));
+            put(buf, corner, 0, &Line::styled(format!(" {position}"), MUTED));
+        }
+        put(buf, hints, 0, &self.hints(usize::from(hints.width)));
+        if !search.is_empty() {
+            put(buf, search, 0, &self.prompt());
+            let typed = columns(PROMPT.width() + self.app.query.width());
+            let column = search.x + typed.min(search.width - 1);
+            frame.set_cursor_position(Position::new(column, search.y));
+        }
+    }
+
+    fn body(&mut self, buf: &mut Buffer, area: Rect) {
+        if self.app.narrow() {
+            match self.app.screen {
+                Screen::List => self.list_pane(buf, area),
+                Screen::Note => self.note_pane(buf, area),
+            }
+            return;
+        }
+        let (list, rest) = cut_left(area, side_width(area.width));
+        let (divider, rest) = cut_left(rest, 1);
+        let (_, note) = cut_left(rest, 1);
+        self.list_pane(buf, list);
+        for y in divider.top()..divider.bottom() {
+            buf.set_stringn(divider.x, y, DIVIDER, usize::from(divider.width), MUTED);
+        }
+        self.note_pane(buf, note);
+    }
+
+    fn list_pane(&mut self, buf: &mut Buffer, area: Rect) {
+        self.panes.list = area;
+        if self.rows.is_empty() {
+            let why = if searching(&self.app) {
+                "No matches".to_owned()
+            } else {
+                format!("No Markdown files in {}", self.app.vault.root().display())
+            };
+            put(buf, area, 0, &Line::styled(why, MUTED));
+            return;
+        }
+        let focused = self.target() == Target::Rows;
+        let shown = self.row.fit(self.rows.len(), usize::from(area.height));
+        for (y, index) in (0..).zip(shown) {
+            put(buf, area, y, &row_line(&self.rows[index]));
+            if index == self.row.at {
+                select(buf, area, y, focused);
+            }
+        }
+    }
+
+    fn note_pane(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(note) = &self.app.note else {
+            put(buf, area, 0, &Line::styled("Pick a note", MUTED));
+            return;
+        };
+        let mut area = area;
+        if !self.app.narrow() {
+            let (title, rest) = cut_top(area, 1);
+            put(buf, title, 0, &title_line(note));
+            self.panes.title = title;
+            area = rest;
+        }
+        self.panes.note = area;
+        if self.app.links_open {
+            self.links(buf, area);
+        } else if let Some(error) = &note.error {
+            put(buf, area, 0, &Line::styled(error.as_str(), ERROR));
+        } else {
+            self.document(buf, area);
+        }
+    }
+
+    fn links(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(note) = &self.app.note else {
+            return;
+        };
+        if note.links.is_empty() {
+            put(buf, area, 0, &Line::styled("No links", MUTED));
+            return;
+        }
+        let focused = self.app.screen == Screen::Note;
+        let shown = self.link.fit(note.links.len(), usize::from(area.height));
+        for (y, index) in (0..).zip(shown) {
+            put(buf, area, y, &link_line(&note.links[index]));
+            if index == self.link.at {
+                select(buf, area, y, focused);
+            }
+        }
+    }
+
+    fn document(&mut self, buf: &mut Buffer, area: Rect) {
+        let Some(note) = &self.app.note else {
+            return;
+        };
+        let doc = match self.doc.take() {
+            Some(doc) if doc.width == area.width => doc,
+            _ => Doc {
+                width: area.width,
+                lines: markdown::render(&note.source, &note.marks, usize::from(area.width)),
+            },
+        };
+        let height = usize::from(area.height);
+        self.scroll = self.scroll.min(doc.lines.len().saturating_sub(height));
+        for (y, line) in (0..).zip(doc.lines.iter().skip(self.scroll).take(height)) {
+            put(buf, area, y, line);
+        }
+        self.doc = Some(doc);
+    }
+
+    fn head(&self) -> Line<'_> {
+        match (self.app.screen, &self.app.note) {
+            (Screen::Note, Some(note)) if self.app.narrow() => title_line(note),
+            _ => Line::styled(view::breadcrumb(&self.app), MUTED),
+        }
+    }
+
+    fn prompt(&self) -> Line<'_> {
+        let query = match self.app.query.as_str() {
+            "" => Span::styled("Search notes", MUTED),
+            query => Span::raw(query),
+        };
+        Line::from(vec![Span::styled(PROMPT, ACCENT), query])
+    }
+
+    fn position(&self) -> Option<String> {
+        let doc = self.doc.as_ref()?;
+        let height = usize::from(self.panes.note.height);
+        let reading = self.panes.note.width == doc.width && !self.app.links_open;
+        if !reading || doc.lines.len() <= height {
+            return None;
+        }
+        Some(format!(
+            "{}%",
+            (self.scroll + height) * 100 / doc.lines.len()
+        ))
+    }
+
+    fn hints(&self, width: usize) -> Line<'static> {
+        let links = self
+            .linked()
+            .map(|links| format!("links {}", links.len()))
+            .unwrap_or_default();
+        let can_go_up = !self.app.dir.is_empty();
+        let has_note = self.app.note.is_some();
+        let hints: &[(&str, &str, bool)] = match self.target() {
+            Target::Rows if self.typing => &[
+                ("enter", "open", true),
+                ("↑/↓", "choose", true),
+                ("esc", "cancel", true),
+            ],
+            Target::Rows => &[
+                ("j/k", "move", true),
+                ("enter", "open", true),
+                ("h", "up", can_go_up),
+                ("/", "search", true),
+                ("tab", "note", has_note),
+                ("l", &links, !links.is_empty()),
+                ("q", "quit", true),
+            ],
+            Target::Doc => &[
+                ("j/k", "scroll", true),
+                ("h", "back", true),
+                ("l", &links, !links.is_empty()),
+                ("/", "search", true),
+                ("tab", "files", true),
+                ("q", "quit", true),
+            ],
+            Target::Links => &[
+                ("j/k", "move", true),
+                ("enter", "follow", true),
+                ("h", "close", true),
+                ("tab", "files", true),
+                ("q", "quit", true),
+            ],
+        };
+        let mut line = Line::default();
+        for (key, label, _) in hints.iter().filter(|(_, _, shown)| *shown) {
+            let gap = if line.spans.is_empty() { "" } else { HINT_GAP };
+            if line.width() + gap.width() + key.width() + 1 + label.width() > width {
+                break;
+            }
+            line.push_span(Span::raw(gap));
+            line.push_span(Span::styled((*key).to_owned(), STRONG));
+            line.push_span(Span::styled(format!(" {label}"), MUTED));
+        }
+        line
+    }
+}
+
+fn columns(width: usize) -> u16 {
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+fn side_width(width: u16) -> u16 {
+    (f64::from(width) * view::LIST_BASIS).min(view::LIST_MAX_CH) as u16
+}
+
+fn cut_top(area: Rect, rows: u16) -> (Rect, Rect) {
+    let rows = rows.min(area.height);
+    let top = Rect {
+        height: rows,
+        ..area
+    };
+    let rest = Rect {
+        y: area.y + rows,
+        height: area.height - rows,
+        ..area
+    };
+    (top, rest)
+}
+
+fn cut_bottom(area: Rect, rows: u16) -> (Rect, Rect) {
+    cut_top(area, area.height.saturating_sub(rows))
+}
+
+fn cut_left(area: Rect, columns: u16) -> (Rect, Rect) {
+    let columns = columns.min(area.width);
+    let left = Rect {
+        width: columns,
+        ..area
+    };
+    let rest = Rect {
+        x: area.x + columns,
+        width: area.width - columns,
+        ..area
+    };
+    (left, rest)
+}
+
+fn cut_right(area: Rect, columns: u16) -> (Rect, Rect) {
+    cut_left(area, area.width.saturating_sub(columns))
+}
+
+fn put(buf: &mut Buffer, area: Rect, row: u16, line: &Line<'_>) {
+    if row < area.height {
+        buf.set_line(area.x, area.y + row, line, area.width);
+    }
+}
+
+fn select(buf: &mut Buffer, area: Rect, row: u16, focused: bool) {
+    let line = Rect {
+        y: area.y + row,
+        height: 1,
+        ..area
+    };
+    buf.set_style(line, if focused { FOCUSED } else { STRONG });
+}
+
+fn title_line(note: &Note) -> Line<'_> {
+    Line::from(vec![
+        Span::styled(note.title.as_str(), ACCENT),
+        Span::raw("  "),
+        Span::styled(note.path.as_str(), MUTED),
+    ])
+}
+
+fn row_line(row: &Row) -> Line<'_> {
+    match row {
+        Row::Up => Line::raw(".."),
+        Row::Dir(dir) => Line::styled(format!("{}/", vault::name(dir)), FOLDER),
+        Row::Note(path) => Line::raw(vault::name(path)),
+        Row::Hit(path) => {
+            let folder = match vault::parent(path) {
+                "" => "/",
+                folder => folder,
+            };
+            Line::from(vec![
+                Span::raw(view::stem(path)),
+                Span::raw("  "),
+                Span::styled(folder, MUTED),
+            ])
+        }
+    }
+}
+
+fn link_line(link: &NoteLink) -> Line<'_> {
+    match &link.path {
+        Some(path) => Line::from(vec![
+            Span::raw(link.label.as_str()),
+            Span::raw("  "),
+            Span::styled(path.as_str(), MUTED),
+        ]),
+        None => Line::styled(format!("{}  missing", link.label), MUTED),
+    }
+}

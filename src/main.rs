@@ -2,6 +2,7 @@ mod app;
 mod links;
 mod plain;
 mod search;
+mod tui;
 mod update;
 mod vault;
 mod view;
@@ -22,9 +23,13 @@ use crate::vault::Vault;
 
 const USAGE: &str = "usage: rbook [--plain] [DIR] [NOTE]
        rbook update
-  --plain  print note paths (or NOTE) as plain text
+  --plain  use the built-in terminal interface, even in a TSP terminal
   update   replace this binary with the latest release
            (to open a folder named update: rbook ./update)
+rbook opens DIR (default: the current folder) to read, at NOTE when given:
+a native view in a TSP terminal, its own terminal interface anywhere else.
+When its input or output is not a terminal it prints the note paths, or
+NOTE itself, as plain text: rbook DIR | head, rbook DIR NOTE > copy.md
 rbook looks for a new release at most once a day and says when there is one;
 set RBOOK_NO_UPDATE_CHECK=1 to turn that off";
 const MAX_REOPENS: u32 = 3;
@@ -33,6 +38,12 @@ const EIO: i32 = 5;
 enum Stop {
     Quit,
     GaveUp(String),
+}
+
+enum Mode<S> {
+    Native(S),
+    Tui,
+    Print,
 }
 
 enum Args {
@@ -85,28 +96,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         None => None,
     };
-    let session = if plain {
-        None
-    } else {
+    let connect = || {
         let options = Options::new().app("rbook").version(update::CURRENT);
-        Session::<Msg>::connect(options)?
+        Session::<Msg>::connect(options)
     };
-    let Some(session) = session else {
-        let printed = plain::run(&mut io::stdout().lock(), &vault, note.as_deref());
-        if let Some(version) = newer.filter(|_| io::stderr().is_terminal()) {
-            eprintln!("rbook: version {version} is available, run `rbook update`");
-        }
-        return match printed {
-            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => Err(err.into()),
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
+    match mode(plain, connect, stdin_tty, stdout_tty)? {
+        Mode::Native(session) => serve(session, start(vault, newer, note)),
+        Mode::Tui => match tui::run(start(vault, newer, note)) {
+            Err(err) if !gone(&err) => Err(err.into()),
             _ => Ok(()),
-        };
-    };
+        },
+        Mode::Print => print(&vault, note.as_deref(), newer),
+    }
+}
+
+fn mode<S, E>(
+    plain: bool,
+    connect: impl FnOnce() -> Result<Option<S>, E>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> Result<Mode<S>, E> {
+    let session = if plain { None } else { connect()? };
+    Ok(match session {
+        Some(session) => Mode::Native(session),
+        None if stdin_tty && stdout_tty => Mode::Tui,
+        None => Mode::Print,
+    })
+}
+
+fn start(vault: Vault, newer: Option<String>, note: Option<String>) -> App {
     let mut app = App::new(vault);
     app.newer = newer;
     if let Some(path) = note {
         app.update(Msg::OpenNote(path));
     }
-    serve(session, app)
+    app
+}
+
+fn print(vault: &Vault, note: Option<&str>, newer: Option<String>) -> Result<(), Box<dyn Error>> {
+    let printed = plain::run(&mut io::stdout().lock(), vault, note);
+    if let Some(version) = newer.filter(|_| io::stderr().is_terminal()) {
+        eprintln!("rbook: version {version} is available, run `rbook update`");
+    }
+    match printed {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => Err(err.into()),
+        _ => Ok(()),
+    }
 }
 
 fn usage_error(message: &str) -> ! {
@@ -306,16 +343,16 @@ fn gave_up(last_error: Option<&str>) -> String {
 fn hung_up(err: &tern_sdk::Error) -> bool {
     match err {
         tern_sdk::Error::InputClosed => true,
-        tern_sdk::Error::Io(source) => {
-            matches!(
-                source.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::UnexpectedEof
-            ) || source.raw_os_error() == Some(EIO)
-        }
+        tern_sdk::Error::Io(source) => gone(source),
         _ => false,
     }
+}
+
+fn gone(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+    ) || err.raw_os_error() == Some(EIO)
 }
 
 fn resize(app: &mut App, caps: &Capabilities) {
@@ -379,6 +416,44 @@ mod tests {
             parse(&["notes", "update"]),
             Ok(Args::Run { note: Some(_), .. })
         ));
+    }
+
+    fn picked(plain: bool, host: bool, stdin_tty: bool, stdout_tty: bool) -> &'static str {
+        let connect = || Ok::<_, ()>(host.then_some(()));
+        match mode(plain, connect, stdin_tty, stdout_tty) {
+            Ok(Mode::Native(())) => "native",
+            Ok(Mode::Tui) => "tui",
+            Ok(Mode::Print) => "print",
+            Err(()) => "error",
+        }
+    }
+
+    #[test]
+    fn a_tsp_host_gets_the_native_view_unless_plain() {
+        assert_eq!(picked(false, true, true, true), "native");
+        assert_eq!(picked(true, true, true, true), "tui");
+    }
+
+    #[test]
+    fn a_terminal_without_tsp_gets_the_tui() {
+        assert_eq!(picked(false, false, true, true), "tui");
+        assert_eq!(picked(true, false, true, true), "tui");
+    }
+
+    #[test]
+    fn a_pipe_on_either_side_prints() {
+        for plain in [false, true] {
+            assert_eq!(picked(plain, false, true, false), "print");
+            assert_eq!(picked(plain, false, false, true), "print");
+            assert_eq!(picked(plain, false, false, false), "print");
+        }
+    }
+
+    #[test]
+    fn plain_never_asks_the_host_and_a_failed_handshake_is_an_error() {
+        let refused = || Err::<Option<()>, _>("refused");
+        assert!(matches!(mode(true, refused, true, true), Ok(Mode::Tui)));
+        assert!(matches!(mode(false, refused, true, true), Err("refused")));
     }
 
     #[test]
