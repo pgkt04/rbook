@@ -1,6 +1,10 @@
 # rbook
 
-A Markdown vault reader built on `tern-sdk`. It opens a folder of notes and subfolders with a file list, links between notes, and search. In a terminal that speaks the Tern Surface Protocol (such as Tern), it draws as a native touch app. Anywhere else it prints plain text.
+A lightweight, Obsidian-style reader for your Markdown notes, made for the terminal. Run it where your notes live and read them from anywhere, over SSH or from your phone.
+
+Point it at a folder and get a file list across all subfolders, links and wikilinks between notes, and search.
+
+The interactive view needs a terminal that supports the Tern Surface Protocol, such as Tern, where it also works by touch. Other terminals get plain text: the list of notes, or a single note.
 
 ## Install
 
