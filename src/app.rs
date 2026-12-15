@@ -12,6 +12,7 @@ pub enum Msg {
     Back,
     Files,
     Note,
+    ToggleList,
     ToggleLinks,
     ClearSearch,
     FocusSearch,
@@ -59,6 +60,7 @@ pub struct App {
     pub note: Option<Note>,
     pub history: Vec<String>,
     pub links_open: bool,
+    pub list_hidden: bool,
     pub newer: Option<String>,
     pub cols: u32,
     pub cell_w: f64,
@@ -77,6 +79,7 @@ impl App {
             note: None,
             history: Vec::new(),
             links_open: false,
+            list_hidden: false,
             newer: None,
             cols: 80,
             cell_w: DEFAULT_CELL_W,
@@ -92,6 +95,15 @@ impl App {
         if let Some(w) = cell_w.filter(|w| *w > 0.0) {
             self.cell_w = w;
         }
+        self.settle();
+    }
+
+    pub fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    pub fn list_collapsed(&self) -> bool {
+        self.list_hidden && !self.narrow() && self.note.is_some() && self.query.is_empty()
     }
 
     pub fn results(&self) -> Vec<&str> {
@@ -99,6 +111,24 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Effect {
+        let effect = self.apply(msg);
+        self.settle();
+        effect
+    }
+
+    pub fn key(&mut self, key: &Key) -> Effect {
+        let effect = self.press(key);
+        self.settle();
+        effect
+    }
+
+    fn settle(&mut self) {
+        if self.list_collapsed() {
+            self.screen = Screen::Note;
+        }
+    }
+
+    fn apply(&mut self, msg: Msg) -> Effect {
         match msg {
             Msg::OpenDir(dir) => {
                 self.dir = dir;
@@ -123,6 +153,10 @@ impl App {
                 self.screen = Screen::Note;
                 Effect::Redraw
             }
+            Msg::ToggleList => {
+                self.list_hidden = !self.list_hidden;
+                Effect::Redraw
+            }
             Msg::ToggleLinks => {
                 self.links_open = !self.links_open;
                 if self.links_open {
@@ -140,7 +174,7 @@ impl App {
         }
     }
 
-    pub fn key(&mut self, key: &Key) -> Effect {
+    fn press(&mut self, key: &Key) -> Effect {
         if key.is("ctrl+c") || key.is("ctrl+d") {
             return Effect::Quit;
         }
@@ -421,6 +455,48 @@ mod tests {
         app.update(Msg::Files);
         assert_eq!(app.update(Msg::Note), Effect::Redraw);
         assert_eq!(app.screen, Screen::Note);
+    }
+
+    #[test]
+    fn a_hidden_list_collapses_only_beside_an_open_note_on_a_wide_screen() {
+        let mut app = app(&["a.md", "b.md"]);
+        app.resize(120, Some(8.0));
+        assert_eq!(app.update(Msg::ToggleList), Effect::Redraw);
+        assert!(app.list_hidden && !app.list_collapsed());
+        app.update(Msg::OpenNote("a.md".into()));
+        assert!(app.list_collapsed());
+        app.key(&typed("b"));
+        assert!(!app.list_collapsed());
+        assert_eq!(app.screen, Screen::List);
+        app.key(&Key::named("escape"));
+        assert!(app.list_collapsed());
+        app.resize(40, Some(8.0));
+        assert!(!app.list_collapsed());
+        app.resize(120, Some(8.0));
+        app.update(Msg::ToggleList);
+        assert!(!app.list_hidden && !app.list_collapsed());
+    }
+
+    #[test]
+    fn a_collapsed_list_keeps_the_note_in_charge_of_back() {
+        let mut app = app(&["x/a.md", "x/b.md"]);
+        app.resize(120, Some(8.0));
+        app.update(Msg::OpenNote("x/a.md".into()));
+        app.update(Msg::Files);
+        app.update(Msg::ToggleList);
+        assert_eq!(app.screen, Screen::Note);
+        app.update(Msg::Files);
+        assert_eq!(app.screen, Screen::Note);
+        app.key(&typed("b"));
+        app.key(&Key::named("escape"));
+        assert_eq!(app.screen, Screen::Note);
+        app.update(Msg::Back);
+        assert!(app.note.is_none());
+        assert_eq!(app.dir, "x");
+        app.resize(40, Some(8.0));
+        app.update(Msg::OpenNote("x/a.md".into()));
+        app.update(Msg::Files);
+        assert_eq!(app.screen, Screen::List);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{ACCENT, Doc, ERROR, FOLDER, MUTED, Row, STRONG, Target, Tui, markdown, searching};
+use super::{ACCENT, Doc, ERROR, FOLDER, MUTED, Row, STRONG, Target, Tui, markdown};
 use crate::app::{Note, NoteLink, Screen};
 use crate::{vault, view};
 
@@ -13,6 +13,7 @@ const PROMPT: &str = "/ ";
 const DIVIDER: &str = "│";
 const HINT_GAP: &str = "  ";
 const FOCUSED: Style = Style::new().add_modifier(Modifier::REVERSED);
+const MEASURE: u16 = 100;
 
 impl Tui {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
@@ -47,10 +48,18 @@ impl Tui {
 
     fn body(&mut self, buf: &mut Buffer, area: Rect) {
         if self.app.narrow() {
-            match self.app.screen {
-                Screen::List => self.list_pane(buf, area),
-                Screen::Note => self.note_pane(buf, area),
+            if self.list_shown() {
+                self.list_pane(buf, area);
+            } else {
+                self.note_pane(buf, area);
             }
+            return;
+        }
+        if !self.list_shown() {
+            let measure = area.width.min(MEASURE);
+            let (_, rest) = cut_left(area, (area.width - measure) / 2);
+            let (note, _) = cut_left(rest, measure);
+            self.note_pane(buf, note);
             return;
         }
         let (list, rest) = cut_left(area, side_width(area.width));
@@ -66,7 +75,7 @@ impl Tui {
     fn list_pane(&mut self, buf: &mut Buffer, area: Rect) {
         self.panes.list = area;
         if self.rows.is_empty() {
-            let why = if searching(&self.app) {
+            let why = if self.app.searching() {
                 "No matches".to_owned()
             } else {
                 format!("No Markdown files in {}", self.app.vault.root().display())
@@ -145,7 +154,7 @@ impl Tui {
 
     fn head(&self) -> Line<'_> {
         match (self.app.screen, &self.app.note) {
-            (Screen::Note, Some(note)) if self.app.narrow() => title_line(note),
+            (Screen::Note, Some(note)) if self.app.narrow() && !self.typing => title_line(note),
             _ => Line::styled(view::breadcrumb(&self.app), MUTED),
         }
     }
@@ -178,6 +187,8 @@ impl Tui {
             .unwrap_or_default();
         let can_go_up = !self.app.dir.is_empty();
         let has_note = self.app.note.is_some();
+        let sidebar = self.sidebar();
+        let split = self.list_shown() || self.app.narrow();
         let hints: &[(&str, &str, bool)] = match self.target() {
             Target::Rows if self.typing => &[
                 ("enter", "open", true),
@@ -191,6 +202,7 @@ impl Tui {
                 ("/", "search", true),
                 ("tab", "note", has_note),
                 ("l", &links, !links.is_empty()),
+                ("b", "sidebar", sidebar),
                 ("q", "quit", true),
             ],
             Target::Doc => &[
@@ -198,14 +210,16 @@ impl Tui {
                 ("h", "back", true),
                 ("l", &links, !links.is_empty()),
                 ("/", "search", true),
-                ("tab", "files", true),
+                ("tab", "files", split),
+                ("b", "sidebar", sidebar),
                 ("q", "quit", true),
             ],
             Target::Links => &[
                 ("j/k", "move", true),
                 ("enter", "follow", true),
                 ("h", "close", true),
-                ("tab", "files", true),
+                ("tab", "files", split),
+                ("b", "sidebar", sidebar),
                 ("q", "quit", true),
             ],
         };

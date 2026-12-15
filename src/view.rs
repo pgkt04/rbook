@@ -11,6 +11,20 @@ pub const TOP: &str = "main.head";
 pub const LIST_BASIS: f64 = 0.25;
 pub const LIST_MAX_CH: f64 = 32.0;
 
+const SIDE: &str = "rbook.side";
+const LIST: &str = "rbook.list";
+
+pub const STYLE: &str = r#"
+[data-role="rbook.side"] {
+  position: sticky;
+  top: 12px;
+  align-self: flex-start;
+}
+[data-role="rbook.side"] [data-role="rbook.list"] {
+  max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
+}
+"#;
+
 pub fn view(app: &App) -> View<Msg> {
     View::new().main(main(app)).dock(dock(app))
 }
@@ -26,9 +40,12 @@ fn main(app: &App) -> Node<Msg> {
             Screen::Note => col.children(note_body(app)),
         }
         .into()
+    } else if app.list_collapsed() {
+        col.children(note_body(app)).into()
     } else {
         let side = ui::col()
             .key("side")
+            .role(SIDE)
             .basis(LIST_BASIS)
             .max(ui::Bound::w(ui::Extent::Ch(LIST_MAX_CH)))
             .shrink(0.0)
@@ -133,7 +150,7 @@ fn list_body(app: &App) -> Node<Msg> {
         };
         rows.push(row.into());
     }
-    ui::list().key("list").children(rows).into()
+    ui::list().key("list").role(LIST).children(rows).into()
 }
 
 fn search_body(app: &App) -> Node<Msg> {
@@ -149,7 +166,7 @@ fn search_body(app: &App) -> Node<Msg> {
             .detail(detail.to_owned())
             .on_select(open_note(path))
     });
-    ui::list().key("list").children(rows).into()
+    ui::list().key("list").role(LIST).children(rows).into()
 }
 
 fn note_body(app: &App) -> Vec<Node<Msg>> {
@@ -205,6 +222,12 @@ fn dock(app: &App) -> Node<Msg> {
     }
     if app.narrow() && app.screen == Screen::Note {
         items.push(button("files", "Files", Msg::Files));
+    } else if !app.narrow() && app.note.is_some() {
+        let toggle = ui::button("Files")
+            .key("files")
+            .on(!app.list_hidden)
+            .on_click(Msg::ToggleList);
+        items.push(toggle.into());
     }
     let links_shown = app.screen == Screen::Note || !app.narrow();
     if let Some(note) = app
@@ -423,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_note_shows_both_columns_without_files() {
+    fn wide_note_shows_both_columns_and_a_files_toggle() {
         let a = with_note(app(200));
         let (main, dock) = regions(&a);
         assert_eq!(key(&main.child_nodes()[0]), "head");
@@ -431,7 +454,45 @@ mod tests {
         assert!(find(&main, "pane").and_then(|p| find(p, "doc")).is_some());
         assert_eq!(main.child_nodes()[0].props()["text"], "brain");
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "links", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
+        let files = find(bar(&dock), "files").expect("files");
+        assert_eq!(files.props()["on"], true);
+        assert_eq!(find(&main, "side").expect("side").props()["role"], SIDE);
+        assert_eq!(find(&main, "list").expect("list").props()["role"], LIST);
+    }
+
+    #[test]
+    fn a_hidden_list_leaves_the_note_alone_until_a_search_needs_it() {
+        let mut a = with_note(app(200));
+        a.update(Msg::ToggleList);
+        let (main, dock) = regions(&a);
+        assert!(find(&main, "side").is_none() && find(&main, "list").is_none());
+        let kinds: Vec<&str> = main.child_nodes().iter().map(key).collect();
+        assert_eq!(kinds, ["head", "title", "doc"]);
+        assert_eq!(
+            find(bar(&dock), "files").expect("files").props()["on"],
+            false
+        );
+        a.query = "y".into();
+        let (main, _) = regions(&a);
+        assert!(find(&main, "side").and_then(|s| find(s, "list")).is_some());
+        a.query.clear();
+        a.cols = 40;
+        let (main, dock) = regions(&a);
+        assert!(find(&main, "doc").is_some());
+        assert!(
+            find(bar(&dock), "files")
+                .expect("files")
+                .props()
+                .get("on")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_files_toggle_waits_for_a_note() {
+        let (_, dock) = regions(&app(200));
+        assert!(find(bar(&dock), "files").is_none());
     }
 
     #[test]

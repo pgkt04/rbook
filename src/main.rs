@@ -15,7 +15,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
-use tern_sdk::wire::RevealAt;
+use tern_sdk::wire::{RevealAt, feature};
 use tern_sdk::{Capabilities, Event, Font, Input, Options, Session, Surface, SurfaceOptions};
 
 use crate::app::{App, Effect, Msg};
@@ -366,6 +366,9 @@ fn open_surface(session: &mut Session<Msg>, app: &App) -> Result<Surface, tern_s
         .closable(true)
         .keep(false);
     let sf = session.open(options)?;
+    if session.caps().has_feature(feature::STYLES) {
+        session.stylesheet(sf, "rbook", Some(view::STYLE))?;
+    }
     session.render(sf, view::view(app))?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;

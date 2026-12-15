@@ -195,8 +195,60 @@ fn an_open_note_is_rendered_beside_the_list() {
     );
     assert_eq!(
         shown[13],
-        "j/k scroll  h back  l links 2  / search  tab files  q quit"
+        "j/k scroll  h back  l links 2  / search  tab files  b sidebar  q quit"
     );
+}
+
+#[test]
+fn the_sidebar_key_gives_the_note_the_whole_width_centered() {
+    let fixture = Fixture::new("sidebar");
+    let mut tui = fixture.tui();
+    assert_eq!(tui.command(&key(KeyCode::Char('b'))), Command::Nothing);
+    open_inbox(&mut tui);
+    assert_eq!(
+        tui.command(&key(KeyCode::Char('b'))),
+        Command::Send(Msg::ToggleList)
+    );
+    keys(&mut tui, "b");
+    let shown = screen(&mut tui, 140, 14);
+    assert!(shown.iter().all(|line| !line.contains('│')), "{shown:?}");
+    assert_eq!(shown[1], format!("{:20}Inbox  inbox.md", ""));
+    assert_eq!(shown[2], format!("{:20}Inbox", ""));
+    assert_eq!(
+        shown[13],
+        "j/k scroll  h back  l links 2  / search  b sidebar  q quit"
+    );
+    let _ = press(&mut tui, KeyCode::Tab);
+    assert_eq!(tui.app.screen, Screen::Note);
+    assert_eq!(screen(&mut tui, 90, 14)[1], "Inbox  inbox.md");
+    keys(&mut tui, "/");
+    let shown = screen(&mut tui, 140, 14);
+    assert_eq!(panes(&shown).0[2], "inbox.md");
+    let _ = press(&mut tui, KeyCode::Esc);
+    assert!(screen(&mut tui, 140, 14)[1].starts_with("    "));
+    keys(&mut tui, "b");
+    let shown = screen(&mut tui, 140, 14);
+    assert_eq!(panes(&shown).0[2], "inbox.md");
+    assert_eq!(tui.app.screen, Screen::Note);
+    keys(&mut tui, "b");
+    screen(&mut tui, 60, 14);
+    assert_eq!(tui.command(&key(KeyCode::Char('b'))), Command::Nothing);
+    let _ = press(&mut tui, KeyCode::Tab);
+    assert_eq!(screen(&mut tui, 60, 14)[1], "archive/");
+}
+
+#[test]
+fn search_from_a_narrow_note_shows_the_list_and_escape_returns() {
+    let fixture = Fixture::new("narrow-search");
+    let mut tui = fixture.tui();
+    screen(&mut tui, 60, 14);
+    open_inbox(&mut tui);
+    keys(&mut tui, "/");
+    let shown = screen(&mut tui, 60, 14);
+    assert!(shown[0].starts_with("rbook-tui-"));
+    assert_eq!(shown[1], "archive/");
+    let _ = press(&mut tui, KeyCode::Esc);
+    assert_eq!(screen(&mut tui, 60, 14)[..2], ["Inbox  inbox.md", "Inbox"]);
 }
 
 #[test]
@@ -218,7 +270,7 @@ fn links_list_follows_a_link_and_back_returns() {
     );
     assert_eq!(
         shown[9],
-        "j/k move  enter follow  h close  tab files  q quit"
+        "j/k move  enter follow  h close  tab files  b sidebar  q quit"
     );
     keys(&mut tui, "j");
     let _ = press(&mut tui, KeyCode::Enter);

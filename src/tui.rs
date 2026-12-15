@@ -228,6 +228,7 @@ impl Tui {
 
     fn target(&self) -> Target {
         match self.app.screen {
+            _ if self.typing => Target::Rows,
             Screen::List => Target::Rows,
             Screen::Note if self.app.links_open => Target::Links,
             Screen::Note => Target::Doc,
@@ -289,8 +290,23 @@ impl Tui {
                 Screen::List => Command::Send(Msg::Note),
                 Screen::Note => Command::Send(Msg::Files),
             },
+            KeyCode::Char('b') if self.sidebar() => Command::Send(Msg::ToggleList),
             KeyCode::Char('q') => Command::Send(Msg::Quit),
             _ => Command::Nothing,
+        }
+    }
+
+    fn sidebar(&self) -> bool {
+        !self.app.narrow() && self.app.note.is_some()
+    }
+
+    fn list_shown(&self) -> bool {
+        if self.typing {
+            true
+        } else if self.app.narrow() {
+            self.app.screen == Screen::List
+        } else {
+            !self.app.list_collapsed()
         }
     }
 
@@ -406,13 +422,7 @@ impl Tui {
     fn update(&mut self, act: impl FnOnce(&mut App) -> Effect) -> ControlFlow<()> {
         let dir = self.app.dir.clone();
         let reading = Reading::of(&self.app);
-        let effect = match act(&mut self.app) {
-            Effect::Focus => {
-                self.typing = true;
-                self.app.update(Msg::Files)
-            }
-            effect => effect,
-        };
+        let effect = act(&mut self.app);
         match effect {
             Effect::Quit => return ControlFlow::Break(()),
             Effect::Top => {
@@ -430,13 +440,14 @@ impl Tui {
                     };
                 }
             }
-            Effect::Nothing | Effect::Redraw | Effect::Focus => {}
+            Effect::Focus => self.typing = true,
+            Effect::Nothing | Effect::Redraw => {}
         }
         ControlFlow::Continue(())
     }
 
     fn first_row(&self, left: &str) -> usize {
-        if searching(&self.app) {
+        if self.app.searching() {
             return 0;
         }
         let open = self.app.note.as_ref().map(|note| note.path.as_str());
@@ -451,12 +462,8 @@ impl Tui {
     }
 }
 
-fn searching(app: &App) -> bool {
-    !app.query.trim().is_empty()
-}
-
 fn rows(app: &App) -> Vec<Row> {
-    if searching(app) {
+    if app.searching() {
         return app
             .results()
             .into_iter()
