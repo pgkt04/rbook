@@ -1,10 +1,8 @@
 # rbook
 
-A lightweight, Obsidian-style reader for your Markdown notes, made for the terminal. Run it where your notes live and read them from anywhere, over SSH or from your phone.
+A terminal (TUI/CLI) alternative to Obsidian for reading Markdown notes remotely, over SSH or from your phone. Point it at a folder to open your notes and all subfolders, with a file list, links and wikilinks between notes, and search. It's read-only and doesn't edit files.
 
-Point it at a folder and get a file list across all subfolders, links and wikilinks between notes, and search.
-
-The interactive view needs a terminal that supports the Tern Surface Protocol, such as Tern, where it also works by touch. Other terminals get plain text: the list of notes, or a single note.
+It also supports terminals that speak the Tern Surface Protocol (TSP).
 
 ## Install
 
@@ -22,14 +20,34 @@ cargo install --git https://github.com/pgkt04/rbook
 
 ## Use
 
-Run `rbook` for the current directory, `rbook DIR [NOTE]` for a vault or specific note, or `rbook --plain` for plain text output:
-
 ```sh
 rbook
 rbook ~/notes
 rbook ~/notes index.md
 rbook --plain ~/notes
 ```
+
+Run `rbook` to open the current folder, or `rbook DIR [NOTE]` to open a folder, starting at `NOTE` if you pass one. It opens an interactive terminal interface in any terminal. In a TSP terminal, it opens the native view instead; pass `--plain` to force the terminal interface there.
+
+Keys in the terminal interface:
+
+| Key | Action |
+|-----|--------|
+| Arrows, `j`/`k` | Move |
+| `PageUp`/`PageDown`, `g`/`G` | Scroll |
+| `Enter` | Open |
+| `h`, `Backspace` | Go back |
+| `l` | Show the note's links |
+| `/` | Search file names |
+| `?` | Search inside notes (words, with fuzzy matching) |
+| `Tab` | Switch between the two searches while typing |
+| `Esc` | Clear the search |
+| `b` | Hide or show the file list |
+| `q` | Quit |
+
+The mouse works too (click to open, wheel to scroll).
+
+When you pipe or redirect output, `rbook` prints the note paths, or the note itself, as plain text: `rbook ~/notes | grep todo`, `rbook ~/notes index.md > copy.md`.
 
 ## Update
 
