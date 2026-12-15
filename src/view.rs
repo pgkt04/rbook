@@ -1,6 +1,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use tern_sdk::Capabilities;
 use tern_sdk::ui::{self, Node, View};
+use tern_sdk::wire::kind;
 
 use crate::app::{App, Find, Msg, Note, Screen};
 use crate::vault::{self, Entry};
@@ -17,7 +19,7 @@ const HITS: &str = "rbook.hits";
 const HITS_BASIS: f64 = 0.45;
 const HITS_MAX_CH: f64 = 60.0;
 
-pub const STYLE: &str = r#"
+pub const STICKY_STYLE: &str = r#"
 [data-role="rbook.side"] {
   position: sticky;
   top: 12px;
@@ -26,6 +28,9 @@ pub const STYLE: &str = r#"
 [data-role="rbook.side"] :is([data-role="rbook.list"], [data-role="rbook.hits"]) {
   max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
 }
+"#;
+
+pub const HITS_STYLE: &str = r#"
 [data-role="rbook.hits"] > * {
   flex-wrap: wrap;
   row-gap: 0;
@@ -37,11 +42,27 @@ pub const STYLE: &str = r#"
 }
 "#;
 
-pub fn view(app: &App) -> View<Msg> {
-    View::new().main(main(app)).dock(dock(app))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Split,
+    Row,
 }
 
-fn main(app: &App) -> Node<Msg> {
+impl Layout {
+    pub fn for_host(caps: &Capabilities) -> Self {
+        if caps.has_kind(kind::SPLIT) {
+            Self::Split
+        } else {
+            Self::Row
+        }
+    }
+}
+
+pub fn view(app: &App, layout: Layout) -> View<Msg> {
+    View::new().main(main(app, layout)).dock(dock(app))
+}
+
+fn main(app: &App, layout: Layout) -> Node<Msg> {
     let mut col = ui::col().child(head(app));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
@@ -60,25 +81,37 @@ fn main(app: &App) -> Node<Msg> {
         } else {
             (LIST_BASIS, LIST_MAX_CH)
         };
-        let side = ui::col()
-            .key("side")
-            .role(SIDE)
-            .basis(basis)
-            .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
-            .shrink(0.0)
-            .child(list_body(app));
-        let pane = ui::col()
-            .key("pane")
-            .basis(0.0)
-            .grow(1.0)
-            .children(note_body(app));
-        let split = ui::row()
-            .key("split")
-            .align("start")
-            .gap("md")
-            .child(side)
-            .child(pane);
-        col.child(split).into()
+        let list = list_body(app);
+        let pane = ui::col().key("pane").children(note_body(app));
+        match layout {
+            // A growing split in a screen surface takes the height left below the head.
+            Layout::Split => col.child(
+                ui::split()
+                    .key("split")
+                    .grow(1.0)
+                    .sizes(vec![basis, 1.0 - basis])
+                    .child(list)
+                    .child(pane),
+            ),
+            Layout::Row => {
+                let side = ui::col()
+                    .key("side")
+                    .role(SIDE)
+                    .basis(basis)
+                    .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
+                    .shrink(0.0)
+                    .child(list);
+                col.child(
+                    ui::row()
+                        .key("split")
+                        .align("start")
+                        .gap("md")
+                        .child(side)
+                        .child(pane.basis(0.0).grow(1.0)),
+                )
+            }
+        }
+        .into()
     }
 }
 
@@ -376,7 +409,11 @@ mod tests {
     }
 
     fn regions(app: &App) -> (Node<Msg>, Node<Msg>) {
-        let v = view(app);
+        let caps = Capabilities {
+            kinds: vec![kind::SPLIT.into()],
+            ..Default::default()
+        };
+        let v = view(app, Layout::for_host(&caps));
         let [main, dock, _] = v.regions();
         (main.cloned().expect("main"), dock.cloned().expect("dock"))
     }
@@ -492,13 +529,13 @@ mod tests {
         a.find = Find::Text;
         let (main, _) = regions(&a);
         assert_eq!(
-            find(&main, "side").expect("side").props()["basis"],
+            find(&main, "split").expect("split").props()["sizes"][0],
             LIST_BASIS
         );
         a.query = "x".into();
         let (main, _) = regions(&a);
         assert_eq!(
-            find(&main, "side").expect("side").props()["basis"],
+            find(&main, "split").expect("split").props()["sizes"][0],
             HITS_BASIS
         );
         let waiting = find(&main, "list").expect("list");
@@ -600,7 +637,7 @@ mod tests {
         assert_eq!(doc.props()["marks"].as_array().map(Vec::len), Some(2));
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
         assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
-        assert!(find(&main, "list").is_none());
+        assert!(find(&main, "list").is_none() && find(&main, "split").is_none());
     }
 
     #[test]
@@ -608,15 +645,46 @@ mod tests {
         let a = with_note(app(200));
         let (main, dock) = regions(&a);
         assert_eq!(key(&main.child_nodes()[0]), "head");
-        assert!(find(&main, "side").and_then(|s| find(s, "list")).is_some());
-        assert!(find(&main, "pane").and_then(|p| find(p, "doc")).is_some());
+        let split = main
+            .child_nodes()
+            .iter()
+            .find(|node| node.kind() == kind::SPLIT)
+            .expect("a split sized directly by the screen's main region");
+        assert_eq!(split.props()["grow"], 1.0);
+        let [files, note] = split.child_nodes() else {
+            panic!("the list and note must occupy separate split panes");
+        };
+        assert_eq!(files.kind(), "list");
+        assert_eq!(files.props()["role"], LIST);
+        assert!(find(note, "doc").is_some());
         assert_eq!(main.child_nodes()[0].props()["text"], "brain");
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
         assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
         let files = find(bar(&dock), "files").expect("files");
         assert_eq!(files.props()["on"], true);
-        assert_eq!(find(&main, "side").expect("side").props()["role"], SIDE);
-        assert_eq!(find(&main, "list").expect("list").props()["role"], LIST);
+    }
+
+    #[test]
+    fn a_host_without_split_keeps_the_sticky_row_and_width_caps() {
+        let mut app = with_note(app(200));
+        // The scroll feature is an operation, not support for a layout kind.
+        let caps = Capabilities {
+            features: vec!["scroll".into(), "styles".into()],
+            ..Default::default()
+        };
+        for (query, basis, max_w) in [("", LIST_BASIS, "32ch"), ("x", HITS_BASIS, "60ch")] {
+            app.find = Find::Text;
+            app.query = query.into();
+            let v = view(&app, Layout::for_host(&caps));
+            let row = find(v.regions()[0].unwrap(), "split").unwrap();
+            assert_eq!(row.kind(), "row");
+            let side = &row.child_nodes()[0];
+            assert_eq!(side.props()["role"], SIDE);
+            assert_eq!(side.props()["basis"], basis);
+            assert_eq!(side.props()["max"]["w"], max_w);
+            assert!(find(side, "list").is_some());
+            assert!(find(&row.child_nodes()[1], "doc").is_some());
+        }
     }
 
     #[test]
@@ -633,7 +701,7 @@ mod tests {
         );
         a.query = "y".into();
         let (main, _) = regions(&a);
-        assert!(find(&main, "side").and_then(|s| find(s, "list")).is_some());
+        assert!(find(&main, "split").and_then(|s| find(s, "list")).is_some());
         a.query.clear();
         a.cols = 40;
         let (main, dock) = regions(&a);
@@ -657,7 +725,9 @@ mod tests {
     fn narrow_list_screen_hides_links_of_the_open_note() {
         let mut a = with_note(app(40));
         a.screen = Screen::List;
-        let (_, dock) = regions(&a);
+        let (main, dock) = regions(&a);
+        assert!(find(&main, "list").is_some());
+        assert!(find(&main, "doc").is_none() && find(&main, "split").is_none());
         assert!(find(bar(&dock), "links").is_none());
         a.cols = 200;
         let (_, dock) = regions(&a);
