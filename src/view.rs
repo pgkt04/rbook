@@ -1,4 +1,5 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use tern_sdk::Capabilities;
 use tern_sdk::ui::{self, Node, View};
@@ -67,11 +68,92 @@ impl Layout {
     }
 }
 
-pub fn view(app: &App, layout: Layout) -> View<Msg> {
-    View::new().main(main(app, layout)).dock(dock(app))
+const SLIDE: Duration = Duration::from_millis(200);
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+struct Slide {
+    from: f64,
+    to: f64,
+    start: Instant,
+    next: Instant,
 }
 
-fn main(app: &App, layout: Layout) -> Node<Msg> {
+pub struct ViewState {
+    pub layout: Layout,
+    share: f64,
+    slide: Option<Slide>,
+}
+
+impl ViewState {
+    pub fn new(app: &App, layout: Layout) -> Self {
+        Self {
+            layout,
+            share: list_share(app),
+            slide: None,
+        }
+    }
+
+    pub fn build(&self, app: &App) -> View<Msg> {
+        View::new()
+            .main(main(app, self.layout, self.share))
+            .dock(dock(app))
+    }
+
+    pub fn list_visible(&self) -> bool {
+        self.share > 0.0
+    }
+
+    pub fn frame_left(&self, now: Instant) -> Option<Duration> {
+        self.slide
+            .as_ref()
+            .map(|s| s.next.saturating_duration_since(now))
+    }
+
+    pub fn advance(&mut self, app: &App, toggle: bool, reduce_motion: bool, now: Instant) -> bool {
+        let target = list_share(app);
+        let old = self.share;
+        if reduce_motion || self.layout != Layout::Split || app.narrow() || old == target {
+            self.share = target;
+            self.slide = None;
+        } else if let Some(s) = &mut self.slide
+            && s.to == target
+        {
+            if now >= s.start + SLIDE {
+                self.share = target;
+                self.slide = None;
+            } else if now >= s.next {
+                let p = (now - s.start).as_secs_f64() / SLIDE.as_secs_f64();
+                self.share = s.to + (s.from - s.to) * (1.0 - p).powi(3);
+                s.next = (now + FRAME).min(s.start + SLIDE);
+            }
+        } else if toggle {
+            // Reverse from the frame on screen, even between two ticks.
+            self.slide = Some(Slide {
+                from: old,
+                to: target,
+                start: now,
+                next: now + FRAME,
+            });
+        } else {
+            // A search or navigation changed which panes belong on screen.
+            self.share = target;
+            self.slide = None;
+        }
+        old != self.share
+    }
+}
+
+fn list_share(app: &App) -> f64 {
+    if app.list_collapsed() {
+        0.0
+    } else if app.text_search() {
+        HITS_BASIS
+    } else {
+        LIST_BASIS
+    }
+}
+
+fn main(app: &App, layout: Layout, share: f64) -> Node<Msg> {
     let mut col = ui::col().child(head(app));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
@@ -82,34 +164,40 @@ fn main(app: &App, layout: Layout) -> Node<Msg> {
             Screen::Note => col.children(note_body(app)),
         }
         .into()
-    } else if app.list_collapsed() {
+    } else if layout == Layout::Row && share == 0.0 {
         col.children(note_body(app)).into()
     } else {
-        let (basis, max_ch) = if app.text_search() {
-            (HITS_BASIS, HITS_MAX_CH)
-        } else {
-            (LIST_BASIS, LIST_MAX_CH)
-        };
-        let list = list_body(app);
         let pane = ui::col().key("pane").children(note_body(app));
         match layout {
-            Layout::Split => col.child(
-                ui::split()
-                    .key("split")
-                    .h(split_h(app))
-                    .grow(1.0)
-                    .sizes(vec![basis, 1.0 - basis])
-                    .child(list)
-                    .child(pane),
-            ),
+            Layout::Split => {
+                let split = ui::split().key("split").h(split_h(app)).grow(1.0);
+                // Keep the note in its scrolling pane; no list means no handle.
+                let split = if share == 0.0 {
+                    split.sizes(vec![1.0])
+                } else {
+                    split
+                        .min(ui::PaneMin::Each(vec![
+                            Some(ui::Extent::Fraction(0.0)),
+                            None,
+                        ]))
+                        .sizes(vec![share, 1.0 - share])
+                        .child(list_body(app))
+                };
+                col.child(split.child(pane))
+            }
             Layout::Row => {
+                let max_ch = if app.text_search() {
+                    HITS_MAX_CH
+                } else {
+                    LIST_MAX_CH
+                };
                 let side = ui::col()
                     .key("side")
                     .role(SIDE)
-                    .basis(basis)
+                    .basis(share)
                     .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
                     .shrink(0.0)
-                    .child(list);
+                    .child(list_body(app));
                 col.child(
                     ui::row()
                         .key("split")
@@ -430,7 +518,7 @@ mod tests {
             kinds: vec![kind::SPLIT.into()],
             ..Default::default()
         };
-        let v = view(app, Layout::for_host(&caps));
+        let v = ViewState::new(app, Layout::for_host(&caps)).build(app);
         let [main, dock, _] = v.regions();
         (main.cloned().expect("main"), dock.cloned().expect("dock"))
     }
@@ -697,7 +785,7 @@ mod tests {
         for (query, basis, max_w) in [("", LIST_BASIS, "32ch"), ("x", HITS_BASIS, "60ch")] {
             app.find = Find::Text;
             app.query = query.into();
-            let v = view(&app, Layout::for_host(&caps));
+            let v = ViewState::new(&app, Layout::for_host(&caps)).build(&app);
             let row = find(v.regions()[0].unwrap(), "split").unwrap();
             assert_eq!(row.kind(), "row");
             let side = &row.child_nodes()[0];
@@ -715,8 +803,13 @@ mod tests {
         a.update(Msg::ToggleList);
         let (main, dock) = regions(&a);
         assert!(find(&main, "side").is_none() && find(&main, "list").is_none());
-        let kinds: Vec<&str> = main.child_nodes().iter().map(key).collect();
-        assert_eq!(kinds, ["head", "title", "doc"]);
+        let split = find(&main, "split").expect("split");
+        let [pane] = split.child_nodes() else {
+            panic!("a closed list must leave no draggable divider");
+        };
+        assert_eq!(key(pane), "pane");
+        assert!(find(pane, "doc").is_some());
+        assert_eq!(split.props()["sizes"][0], 1.0);
         assert_eq!(
             find(bar(&dock), "files").expect("files").props()["on"],
             false
@@ -735,6 +828,85 @@ mod tests {
                 .get("on")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn files_ease_between_the_settled_layouts() {
+        use tern_sdk::reconcile::Doc;
+
+        let mut a = with_note(app(200));
+        let mut state = ViewState::new(&a, Layout::Split);
+        let mut now = Instant::now();
+        for (from, to) in [(LIST_BASIS, 0.0), (0.0, LIST_BASIS)] {
+            let before = Doc::from_view(state.build(&a)).unwrap();
+            a.update(Msg::ToggleList);
+            assert!(!state.advance(&a, true, false, now));
+            assert_eq!(state.share, from);
+            let first = Doc::from_view(state.build(&a)).unwrap();
+            assert_eq!(before.regions()[0], first.regions()[0]);
+            assert!(state.advance(&a, false, false, now + SLIDE / 2));
+            assert_eq!(state.share, to + (from - to) / 8.0);
+            now += SLIDE;
+            assert!(state.advance(&a, false, false, now));
+            assert_eq!(state.share, to);
+            assert_eq!(state.frame_left(now), None);
+            let at_rest = ViewState::new(&a, Layout::Split).build(&a);
+            assert_eq!(
+                Doc::from_view(state.build(&a)).unwrap(),
+                Doc::from_view(at_rest).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn another_click_reverses_from_the_frame_on_screen() {
+        let mut a = with_note(app(200));
+        let mut state = ViewState::new(&a, Layout::Split);
+        let start = Instant::now();
+        a.update(Msg::ToggleList);
+        state.advance(&a, true, false, start);
+        state.advance(&a, false, false, start + SLIDE / 2);
+        let middle = state.share;
+        let reverse = start + SLIDE / 2 + FRAME / 2;
+        a.update(Msg::ToggleList);
+        assert!(!state.advance(&a, true, false, reverse));
+        assert_eq!(state.share, middle);
+        state.advance(&a, false, false, reverse + SLIDE / 2);
+        assert_eq!(state.share, LIST_BASIS + (middle - LIST_BASIS) / 8.0);
+        state.advance(&a, false, false, reverse + SLIDE);
+        assert_eq!(state.share, LIST_BASIS);
+    }
+
+    #[test]
+    fn reduce_motion_settles_a_click_or_an_ongoing_slide() {
+        let mut a = with_note(app(200));
+        let mut state = ViewState::new(&a, Layout::Split);
+        let now = Instant::now();
+        a.update(Msg::ToggleList);
+        assert!(state.advance(&a, true, true, now));
+        assert_eq!(state.share, 0.0);
+        assert_eq!(state.frame_left(now), None);
+        a.update(Msg::ToggleList);
+        state.advance(&a, true, false, now);
+        state.advance(&a, false, false, now + FRAME);
+        assert!(state.advance(&a, false, true, now + FRAME));
+        assert_eq!(state.share, LIST_BASIS);
+        assert_eq!(state.frame_left(now + FRAME), None);
+    }
+
+    #[test]
+    fn a_search_reveals_the_hits_without_waiting_for_a_slide() {
+        let mut a = with_note(app(200));
+        let mut state = ViewState::new(&a, Layout::Split);
+        let now = Instant::now();
+        a.update(Msg::ToggleList);
+        state.advance(&a, true, false, now);
+        state.advance(&a, false, false, now + FRAME);
+        a.find = Find::Text;
+        a.query = "note".into();
+        state.advance(&a, false, false, now + FRAME);
+        assert_eq!(state.share, HITS_BASIS);
+        assert_eq!(state.frame_left(now + FRAME), None);
     }
 
     #[test]

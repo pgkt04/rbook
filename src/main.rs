@@ -15,6 +15,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
+use std::time::Instant;
 
 use tern_sdk::wire::{RevealAt, ScrollBy, feature};
 use tern_sdk::{
@@ -24,7 +25,7 @@ use tern_sdk::{
 use crate::app::{App, Effect, Msg};
 use crate::search::TextIndex;
 use crate::vault::Vault;
-use crate::view::Layout;
+use crate::view::{Layout, ViewState};
 
 const USAGE: &str = "usage: rbook [DIR] [NOTE]
        rbook tui [DIR] [NOTE]
@@ -308,12 +309,14 @@ fn serve(mut session: Session<Msg>, app: App) -> Result<(), Box<dyn Error>> {
 
 fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error> {
     resize(&mut app, session.caps());
-    let layout = Layout::for_host(session.caps());
-    let mut sf = open_surface(session, &app, layout)?;
+    let mut view = ViewState::new(&app, Layout::for_host(session.caps()));
+    let mut sf = open_surface(session, &app, &view)?;
     let mut reopens = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let effect = match session.next(None)? {
+        let input = session.next(view.frame_left(Instant::now()))?;
+        let toggle = matches!(input, Some(Input::Msg(Msg::ToggleList, _)));
+        let effect = match input {
             None => {
                 let rows = app.rows;
                 resize(&mut app, session.caps());
@@ -345,12 +348,13 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
-        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, layout, effect))? {
+        let moved = view.advance(&app, toggle, session.caps().reduce_motion, Instant::now());
+        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, &view, effect, moved))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
             }
             reopens += 1;
-            sf = open_surface(session, &app, layout)?;
+            sf = open_surface(session, &app, &view)?;
         }
     }
 }
@@ -411,9 +415,9 @@ fn wake_on_winch(waker: Option<Waker>) {
 fn open_surface(
     session: &mut Session<Msg>,
     app: &App,
-    layout: Layout,
+    view: &ViewState,
 ) -> Result<Surface, tern_sdk::Error> {
-    let options = match layout {
+    let options = match view.layout {
         Layout::Split => SurfaceOptions::screen(),
         Layout::Row => SurfaceOptions::inline(),
     };
@@ -426,11 +430,11 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
-        if layout == Layout::Row {
+        if view.layout == Layout::Row {
             session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
         }
     }
-    session.render(sf, view::view(app, layout))?;
+    session.render(sf, view.build(app))?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;
     Ok(sf)
@@ -440,24 +444,22 @@ fn apply(
     session: &mut Session<Msg>,
     sf: Surface,
     app: &App,
-    layout: Layout,
+    view: &ViewState,
     effect: Effect,
+    moved: bool,
 ) -> Result<(), tern_sdk::Error> {
-    match effect {
-        Effect::Nothing | Effect::Quit => return Ok(()),
-        Effect::Focus => return session.focus(sf, Some(view::SEARCH)),
-        Effect::Redraw | Effect::Top | Effect::Search => {
-            session.render(sf, view::view(app, layout))?
-        }
+    if moved || matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
+        session.render(sf, view.build(app))?;
     }
     if matches!(effect, Effect::Top | Effect::Search) {
-        if layout == Layout::Split
+        if view.layout == Layout::Split
             && !app.narrow()
-            && !app.list_collapsed()
             && session.caps().has_feature(feature::SCROLL)
         {
             // Navigation starts the newly shown content at the top, not its sibling.
-            let target = if effect == Effect::Search || app.screen == app::Screen::List {
+            let target = if view.list_visible()
+                && (effect == Effect::Search || app.screen == app::Screen::List)
+            {
                 "main.split.list"
             } else {
                 "main.split.pane"
@@ -467,7 +469,7 @@ fn apply(
             session.reveal(sf, view::TOP, RevealAt::Start)?;
         }
     }
-    if effect == Effect::Search {
+    if matches!(effect, Effect::Search | Effect::Focus) {
         session.focus(sf, Some(view::SEARCH))?;
     }
     Ok(())
