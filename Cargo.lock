@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "rbook"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pulldown-cmark",
  "ratatui",
