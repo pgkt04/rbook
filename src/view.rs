@@ -14,7 +14,6 @@ pub const LIST_BASIS: f64 = 0.25;
 pub const LIST_MAX_CH: f64 = 32.0;
 
 const SIDE: &str = "rbook.side";
-const SPLIT: &str = "rbook.split";
 const LIST: &str = "rbook.list";
 const HITS: &str = "rbook.hits";
 const HITS_BASIS: f64 = 0.45;
@@ -31,12 +30,14 @@ pub const STICKY_STYLE: &str = r#"
 }
 "#;
 
-// Without this the split is as tall as the note, so main scrolls both panes together.
-pub const SPLIT_STYLE: &str = r#"
-[data-role="rbook.split"] {
-  min-height: 0;
-}
-"#;
+// Tern's sheets are drawn on a 16px line. Around the split sit main's padding,
+// the head, the gap under it, and the dock (buttons, gap, search row). The
+// slack covers a UI font larger than the terminal's, which zooms that chrome.
+const LINE_PX: f64 = 16.0;
+const CHROME_PX: f64 = 12.0 + 18.0 + 16.0 + 28.0 + 4.0 + 28.0;
+const NOTICE_PX: f64 = 18.0 + 16.0;
+const SLACK_LINES: f64 = 3.0;
+const MIN_LINES: f64 = 6.0;
 
 pub const HITS_STYLE: &str = r#"
 [data-role="rbook.hits"] > * {
@@ -92,11 +93,10 @@ fn main(app: &App, layout: Layout) -> Node<Msg> {
         let list = list_body(app);
         let pane = ui::col().key("pane").children(note_body(app));
         match layout {
-            // A growing split in a screen surface takes the height left below the head.
             Layout::Split => col.child(
                 ui::split()
                     .key("split")
-                    .role(SPLIT)
+                    .h(split_h(app))
                     .grow(1.0)
                     .sizes(vec![basis, 1.0 - basis])
                     .child(list)
@@ -122,6 +122,14 @@ fn main(app: &App, layout: Layout) -> Node<Msg> {
         }
         .into()
     }
+}
+
+// Tern sizes a split to its content, so a tall note made main scroll both panes.
+// As in rmon, plan it from the pty rows a little short, and let grow fill the rest.
+fn split_h(app: &App) -> ui::Extent {
+    let chrome = CHROME_PX + if app.newer.is_some() { NOTICE_PX } else { 0.0 };
+    let lines = (f64::from(app.rows) - chrome / LINE_PX - SLACK_LINES).max(MIN_LINES);
+    ui::Extent::Ch((lines * app.cell_h / app.cell_w).floor())
 }
 
 fn head(app: &App) -> Node<Msg> {
@@ -660,6 +668,11 @@ mod tests {
             .find(|node| node.kind() == kind::SPLIT)
             .expect("a split sized directly by the screen's main region");
         assert_eq!(split.props()["grow"], 1.0);
+        assert!(
+            split.props()["h"]
+                .as_str()
+                .is_some_and(|h| h.ends_with("ch"))
+        );
         let [files, note] = split.child_nodes() else {
             panic!("the list and note must occupy separate split panes");
         };

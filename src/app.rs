@@ -102,11 +102,14 @@ pub struct App {
     pub list_hidden: bool,
     pub newer: Option<String>,
     pub cols: u32,
+    pub rows: u32,
     pub cell_w: f64,
+    pub cell_h: f64,
 }
 
 pub const NARROW_PX: f64 = 600.0;
 pub const DEFAULT_CELL_W: f64 = 8.0;
+pub const DEFAULT_CELL_H: f64 = 17.0;
 
 impl App {
     pub fn new(vault: Vault) -> App {
@@ -123,7 +126,9 @@ impl App {
             list_hidden: false,
             newer: None,
             cols: 80,
+            rows: 24,
             cell_w: DEFAULT_CELL_W,
+            cell_h: DEFAULT_CELL_H,
         }
     }
 
@@ -137,6 +142,13 @@ impl App {
             self.cell_w = w;
         }
         self.settle();
+    }
+
+    pub fn set_rows(&mut self, rows: u32, cell_h: Option<f64>) {
+        self.rows = rows;
+        if let Some(h) = cell_h.filter(|h| *h > 0.0) {
+            self.cell_h = h;
+        }
     }
 
     pub fn searching(&self) -> bool {

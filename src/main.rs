@@ -17,7 +17,9 @@ use std::process;
 use std::thread;
 
 use tern_sdk::wire::{RevealAt, ScrollBy, feature};
-use tern_sdk::{Capabilities, Event, Font, Input, Options, Session, Surface, SurfaceOptions};
+use tern_sdk::{
+    Capabilities, Event, Font, Input, Options, Session, Surface, SurfaceOptions, Waker,
+};
 
 use crate::app::{App, Effect, Msg};
 use crate::search::TextIndex;
@@ -109,6 +111,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     match mode(tui, connect, stdin_tty, stdout_tty)? {
         Mode::Native(session) => {
             let app = start(vault, newer, note);
+            #[cfg(unix)]
+            wake_on_winch(session.waker());
             let waker = session.waker();
             build_index(&app, move || {
                 if let Some(waker) = waker {
@@ -310,8 +314,15 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
     let mut last_error: Option<String> = None;
     loop {
         let effect = match session.next(None)? {
-            None if app.text_search() => Effect::Redraw,
-            None => Effect::Nothing,
+            None => {
+                let rows = app.rows;
+                resize(&mut app, session.caps());
+                if app.rows != rows || app.text_search() {
+                    Effect::Redraw
+                } else {
+                    Effect::Nothing
+                }
+            }
             Some(Input::Msg(msg, _)) => {
                 reopens = 0;
                 app.update(msg)
@@ -377,6 +388,24 @@ fn gone(err: &io::Error) -> bool {
 
 fn resize(app: &mut App, caps: &Capabilities) {
     app.resize(caps.cols, caps.cell.map(|cell| cell.w));
+    // Under a screen surface the pty keeps the pane grid's size.
+    let rows = ratatui::crossterm::terminal::size().map_or(0, |(_, rows)| rows);
+    app.set_rows(u32::from(rows), caps.cell.map(|cell| cell.h));
+}
+
+// Tern's resize event reports only width changes; the pty reports height too.
+#[cfg(unix)]
+fn wake_on_winch(waker: Option<Waker>) {
+    let Some(waker) = waker else { return };
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH])
+    else {
+        return;
+    };
+    thread::spawn(move || {
+        for _ in signals.forever() {
+            waker.wake();
+        }
+    });
 }
 
 fn open_surface(
@@ -397,11 +426,9 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
-        let (name, css) = match layout {
-            Layout::Split => ("split", view::SPLIT_STYLE),
-            Layout::Row => ("side", view::STICKY_STYLE),
-        };
-        session.stylesheet(sf, name, Some(css))?;
+        if layout == Layout::Row {
+            session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
+        }
     }
     session.render(sf, view::view(app, layout))?;
     session.focus(sf, Some(view::SEARCH))?;

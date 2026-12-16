@@ -614,6 +614,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "sha2",
+ "signal-hook",
  "tern-sdk",
  "unicode-width",
 ]
