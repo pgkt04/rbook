@@ -1,5 +1,4 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::{Duration, Instant};
 
 use tern_sdk::Capabilities;
 use tern_sdk::ui::{self, Node, View};
@@ -19,6 +18,7 @@ const LIST: &str = "rbook.list";
 const HITS: &str = "rbook.hits";
 const HITS_BASIS: f64 = 0.45;
 const HITS_MAX_CH: f64 = 60.0;
+const GLIDE_MS: u32 = 200;
 
 pub const STICKY_STYLE: &str = r#"
 [data-role="rbook.side"] {
@@ -58,102 +58,29 @@ pub enum Layout {
     Row,
 }
 
-impl Layout {
-    pub fn for_host(caps: &Capabilities) -> Self {
-        if caps.has_kind(kind::SPLIT) {
-            Self::Split
-        } else {
-            Self::Row
-        }
-    }
-}
-
-const SLIDE: Duration = Duration::from_millis(200);
-const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
-
-struct Slide {
-    from: f64,
-    to: f64,
-    start: Instant,
-    next: Instant,
-}
-
-pub struct ViewState {
+#[derive(Clone, Copy)]
+pub struct Host {
     pub layout: Layout,
-    share: f64,
-    slide: Option<Slide>,
 }
 
-impl ViewState {
-    pub fn new(app: &App, layout: Layout) -> Self {
+impl Host {
+    pub fn of(caps: &Capabilities) -> Self {
         Self {
-            layout,
-            share: list_share(app),
-            slide: None,
+            layout: if caps.has_kind(kind::SPLIT) {
+                Layout::Split
+            } else {
+                Layout::Row
+            },
         }
     }
 
-    pub fn build(&self, app: &App) -> View<Msg> {
-        View::new()
-            .main(main(app, self.layout, self.share))
-            .dock(dock(app))
-    }
-
-    pub fn list_visible(&self) -> bool {
-        self.share > 0.0
-    }
-
-    pub fn frame_left(&self, now: Instant) -> Option<Duration> {
-        self.slide
-            .as_ref()
-            .map(|s| s.next.saturating_duration_since(now))
-    }
-
-    pub fn advance(&mut self, app: &App, toggle: bool, reduce_motion: bool, now: Instant) -> bool {
-        let target = list_share(app);
-        let old = self.share;
-        if reduce_motion || self.layout != Layout::Split || app.narrow() || old == target {
-            self.share = target;
-            self.slide = None;
-        } else if let Some(s) = &mut self.slide
-            && s.to == target
-        {
-            if now >= s.start + SLIDE {
-                self.share = target;
-                self.slide = None;
-            } else if now >= s.next {
-                let p = (now - s.start).as_secs_f64() / SLIDE.as_secs_f64();
-                self.share = s.to + (s.from - s.to) * (1.0 - p).powi(3);
-                s.next = (now + FRAME).min(s.start + SLIDE);
-            }
-        } else if toggle {
-            // Reverse from the frame on screen, even between two ticks.
-            self.slide = Some(Slide {
-                from: old,
-                to: target,
-                start: now,
-                next: now + FRAME,
-            });
-        } else {
-            // A search or navigation changed which panes belong on screen.
-            self.share = target;
-            self.slide = None;
-        }
-        old != self.share
+    // `glide` asks Tern to slide the panes into this view rather than jump.
+    pub fn view(self, app: &App, glide: bool) -> View<Msg> {
+        View::new().main(main(app, self, glide)).dock(dock(app))
     }
 }
 
-fn list_share(app: &App) -> f64 {
-    if app.list_collapsed() {
-        0.0
-    } else if app.text_search() {
-        HITS_BASIS
-    } else {
-        LIST_BASIS
-    }
-}
-
-fn main(app: &App, layout: Layout, share: f64) -> Node<Msg> {
+fn main(app: &App, host: Host, glide: bool) -> Node<Msg> {
     let mut col = ui::col().child(head(app));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
@@ -164,26 +91,32 @@ fn main(app: &App, layout: Layout, share: f64) -> Node<Msg> {
             Screen::Note => col.children(note_body(app)),
         }
         .into()
-    } else if layout == Layout::Row && share == 0.0 {
+    } else if host.layout == Layout::Row && app.list_collapsed() {
         col.children(note_body(app)).into()
     } else {
-        let pane = ui::col().key("pane").children(note_body(app));
-        match layout {
+        let basis = if app.text_search() {
+            HITS_BASIS
+        } else {
+            LIST_BASIS
+        };
+        let pane = ui::col()
+            .key("pane")
+            .prop("motionKey", "note")
+            .children(note_body(app));
+        match host.layout {
             Layout::Split => {
                 let split = ui::split().key("split").h(split_h(app)).grow(1.0);
                 // Keep the note in its scrolling pane; no list means no handle.
-                let split = if share == 0.0 {
+                let split = if app.list_collapsed() {
                     split.sizes(vec![1.0])
                 } else {
-                    split
-                        .min(ui::PaneMin::Each(vec![
-                            Some(ui::Extent::Fraction(0.0)),
-                            None,
-                        ]))
-                        .sizes(vec![share, 1.0 - share])
-                        .child(list_body(app))
+                    split.sizes(vec![basis, 1.0 - basis]).child(list_body(app))
                 };
-                col.child(split.child(pane))
+                // Program frames stutter over a network: Tern moves the panes
+                // that carry a motionKey itself, from this one frame. 0 jumps.
+                col.prop("transition", "layout")
+                    .prop("transitionMs", if glide { GLIDE_MS } else { 0 })
+                    .child(split.child(pane))
             }
             Layout::Row => {
                 let max_ch = if app.text_search() {
@@ -194,7 +127,7 @@ fn main(app: &App, layout: Layout, share: f64) -> Node<Msg> {
                 let side = ui::col()
                     .key("side")
                     .role(SIDE)
-                    .basis(share)
+                    .basis(basis)
                     .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
                     .shrink(0.0)
                     .child(list_body(app));
@@ -279,13 +212,30 @@ fn muted(key: &str, text: impl Into<String>) -> Node<Msg> {
     ui::text(text.into()).key(key).tone("muted").into()
 }
 
+fn listing(role: &str, rows: impl IntoIterator<Item = impl Into<Node<Msg>>>) -> Node<Msg> {
+    ui::list()
+        .key("list")
+        .role(role)
+        .prop("motionKey", "list")
+        .children(rows)
+        .into()
+}
+
+fn no_rows(text: impl Into<String>) -> Node<Msg> {
+    ui::text(text.into())
+        .key("list")
+        .tone("muted")
+        .prop("motionKey", "list")
+        .into()
+}
+
 fn list_body(app: &App) -> Node<Msg> {
     if !app.query.trim().is_empty() {
         return search_body(app);
     }
     if app.vault.notes().is_empty() {
         let root = app.vault.root().display().to_string();
-        return muted("list", format!("No Markdown files in {root}"));
+        return no_rows(format!("No Markdown files in {root}"));
     }
     let mut rows: Vec<Node<Msg>> = Vec::new();
     if !app.dir.is_empty() {
@@ -305,7 +255,7 @@ fn list_body(app: &App) -> Node<Msg> {
         };
         rows.push(row.into());
     }
-    ui::list().key("list").role(LIST).children(rows).into()
+    listing(LIST, rows)
 }
 
 fn search_body(app: &App) -> Node<Msg> {
@@ -314,7 +264,7 @@ fn search_body(app: &App) -> Node<Msg> {
     }
     let results = app.results();
     if results.is_empty() {
-        return muted("list", "No matches");
+        return no_rows("No matches");
     }
     let rows = results.into_iter().map(|path| {
         let dir = vault::parent(path);
@@ -324,15 +274,15 @@ fn search_body(app: &App) -> Node<Msg> {
             .detail(detail.to_owned())
             .on_select(open_note(path))
     });
-    ui::list().key("list").role(LIST).children(rows).into()
+    listing(LIST, rows)
 }
 
 fn hits_body(app: &App) -> Node<Msg> {
     let Some(hits) = app.hits() else {
-        return muted("list", "Indexing notes…");
+        return no_rows("Indexing notes…");
     };
     if hits.is_empty() {
-        return muted("list", "No matches");
+        return no_rows("No matches");
     }
     let rows = hits.into_iter().map(|hit| {
         let key = row_key(("hit", hit.path.as_str()));
@@ -342,7 +292,7 @@ fn hits_body(app: &App) -> Node<Msg> {
             .detail(hit.snippet)
             .on_select(move |_| Msg::OpenHit(path.clone(), line))
     });
-    ui::list().key("list").role(HITS).children(rows).into()
+    listing(HITS, rows)
 }
 
 fn note_body(app: &App) -> Vec<Node<Msg>> {
@@ -518,7 +468,7 @@ mod tests {
             kinds: vec![kind::SPLIT.into()],
             ..Default::default()
         };
-        let v = ViewState::new(app, Layout::for_host(&caps)).build(app);
+        let v = Host::of(&caps).view(app, false);
         let [main, dock, _] = v.regions();
         (main.cloned().expect("main"), dock.cloned().expect("dock"))
     }
@@ -785,7 +735,8 @@ mod tests {
         for (query, basis, max_w) in [("", LIST_BASIS, "32ch"), ("x", HITS_BASIS, "60ch")] {
             app.find = Find::Text;
             app.query = query.into();
-            let v = ViewState::new(&app, Layout::for_host(&caps)).build(&app);
+            let v = Host::of(&caps).view(&app, false);
+            assert!(v.regions()[0].unwrap().props().get("transition").is_none());
             let row = find(v.regions()[0].unwrap(), "split").unwrap();
             assert_eq!(row.kind(), "row");
             let side = &row.child_nodes()[0];
@@ -830,83 +781,112 @@ mod tests {
         );
     }
 
-    #[test]
-    fn files_ease_between_the_settled_layouts() {
+    // What one frame carries: each op's verb and node, with the props it sets.
+    fn changes(from: &View<Msg>, to: &View<Msg>) -> Vec<String> {
+        use tern_sdk::Op;
         use tern_sdk::reconcile::Doc;
 
+        let doc = |v: &View<Msg>| Doc::from_view(v.clone()).unwrap();
+        let mut changes: Vec<String> = doc(from)
+            .ops(&doc(to), "s1")
+            .into_iter()
+            .map(|op| match op {
+                Op::Set { id, props } => {
+                    let props: Vec<String> =
+                        props.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("set {id} {}", props.join(" "))
+                }
+                Op::Add { node, .. } => format!("add {}", node.id),
+                Op::Del { id } => format!("del {id}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        changes.sort();
+        changes
+    }
+
+    fn tern() -> Host {
+        Host::of(&Capabilities {
+            kinds: vec![kind::SPLIT.into()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_files_click_is_one_frame_that_tern_slides() {
         let mut a = with_note(app(200));
-        let mut state = ViewState::new(&a, Layout::Split);
-        let mut now = Instant::now();
-        for (from, to) in [(LIST_BASIS, 0.0), (0.0, LIST_BASIS)] {
-            let before = Doc::from_view(state.build(&a)).unwrap();
-            a.update(Msg::ToggleList);
-            assert!(!state.advance(&a, true, false, now));
-            assert_eq!(state.share, from);
-            let first = Doc::from_view(state.build(&a)).unwrap();
-            assert_eq!(before.regions()[0], first.regions()[0]);
-            assert!(state.advance(&a, false, false, now + SLIDE / 2));
-            assert_eq!(state.share, to + (from - to) / 8.0);
-            now += SLIDE;
-            assert!(state.advance(&a, false, false, now));
-            assert_eq!(state.share, to);
-            assert_eq!(state.frame_left(now), None);
-            let at_rest = ViewState::new(&a, Layout::Split).build(&a);
+        let open = tern().view(&a, false);
+        a.update(Msg::ToggleList);
+        let closed = tern().view(&a, true);
+        assert_eq!(
+            changes(&open, &closed),
+            [
+                "del main.split.list",
+                "set dock.bar.files on=false",
+                "set main transitionMs=200",
+                "set main.split sizes=[1.0]",
+            ]
+        );
+        // A second click mid-slide is again one frame; Tern starts from what it shows.
+        a.update(Msg::ToggleList);
+        let reopened = tern().view(&a, true);
+        assert_eq!(
+            changes(&closed, &reopened),
+            [
+                "add main.split.list",
+                "set dock.bar.files on=true",
+                "set main.split sizes=[0.25,0.75]",
+            ]
+        );
+        assert_eq!(
+            changes(&reopened, &tern().view(&a, false)),
+            ["set main transitionMs=0"]
+        );
+    }
+
+    #[test]
+    fn the_panes_tern_slides_keep_their_motion_keys() {
+        let mut a = with_note(app(200));
+        for hidden in [false, true] {
+            let (main, _) = regions(&a);
+            assert_eq!(main.props()["transition"], "layout");
+            assert_eq!(main.props()["transitionMs"], 0);
+            let split = find(&main, "split").expect("split");
+            let keys: Vec<&str> = split
+                .child_nodes()
+                .iter()
+                .map(|pane| pane.props()["motionKey"].as_str().unwrap_or(""))
+                .collect();
             assert_eq!(
-                Doc::from_view(state.build(&a)).unwrap(),
-                Doc::from_view(at_rest).unwrap()
+                keys,
+                if hidden {
+                    vec!["note"]
+                } else {
+                    vec!["list", "note"]
+                }
             );
+            a.update(Msg::ToggleList);
         }
+        a.query = "qqq".into();
+        let (main, _) = regions(&a);
+        let none = find(&main, "list").expect("list");
+        assert_eq!(none.kind(), "text");
+        assert_eq!(none.props()["motionKey"], "list");
     }
 
     #[test]
-    fn another_click_reverses_from_the_frame_on_screen() {
+    fn a_search_or_a_narrow_pane_never_slides() {
         let mut a = with_note(app(200));
-        let mut state = ViewState::new(&a, Layout::Split);
-        let start = Instant::now();
         a.update(Msg::ToggleList);
-        state.advance(&a, true, false, start);
-        state.advance(&a, false, false, start + SLIDE / 2);
-        let middle = state.share;
-        let reverse = start + SLIDE / 2 + FRAME / 2;
-        a.update(Msg::ToggleList);
-        assert!(!state.advance(&a, true, false, reverse));
-        assert_eq!(state.share, middle);
-        state.advance(&a, false, false, reverse + SLIDE / 2);
-        assert_eq!(state.share, LIST_BASIS + (middle - LIST_BASIS) / 8.0);
-        state.advance(&a, false, false, reverse + SLIDE);
-        assert_eq!(state.share, LIST_BASIS);
-    }
-
-    #[test]
-    fn reduce_motion_settles_a_click_or_an_ongoing_slide() {
-        let mut a = with_note(app(200));
-        let mut state = ViewState::new(&a, Layout::Split);
-        let now = Instant::now();
-        a.update(Msg::ToggleList);
-        assert!(state.advance(&a, true, true, now));
-        assert_eq!(state.share, 0.0);
-        assert_eq!(state.frame_left(now), None);
-        a.update(Msg::ToggleList);
-        state.advance(&a, true, false, now);
-        state.advance(&a, false, false, now + FRAME);
-        assert!(state.advance(&a, false, true, now + FRAME));
-        assert_eq!(state.share, LIST_BASIS);
-        assert_eq!(state.frame_left(now + FRAME), None);
-    }
-
-    #[test]
-    fn a_search_reveals_the_hits_without_waiting_for_a_slide() {
-        let mut a = with_note(app(200));
-        let mut state = ViewState::new(&a, Layout::Split);
-        let now = Instant::now();
-        a.update(Msg::ToggleList);
-        state.advance(&a, true, false, now);
-        state.advance(&a, false, false, now + FRAME);
+        let hidden = tern().view(&a, false);
         a.find = Find::Text;
         a.query = "note".into();
-        state.advance(&a, false, false, now + FRAME);
-        assert_eq!(state.share, HITS_BASIS);
-        assert_eq!(state.frame_left(now + FRAME), None);
+        let found = changes(&hidden, &tern().view(&a, false));
+        assert!(found.contains(&"add main.split.list".to_owned()));
+        assert!(!found.iter().any(|change| change.contains("transitionMs")));
+        a.cols = 40;
+        let (main, _) = regions(&a);
+        assert!(main.props().get("transition").is_none());
     }
 
     #[test]

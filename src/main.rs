@@ -15,7 +15,6 @@ use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
-use std::time::Instant;
 
 use tern_sdk::wire::{RevealAt, ScrollBy, feature};
 use tern_sdk::{
@@ -25,7 +24,7 @@ use tern_sdk::{
 use crate::app::{App, Effect, Msg};
 use crate::search::TextIndex;
 use crate::vault::Vault;
-use crate::view::{Layout, ViewState};
+use crate::view::{Host, Layout};
 
 const USAGE: &str = "usage: rbook [DIR] [NOTE]
        rbook tui [DIR] [NOTE]
@@ -309,13 +308,13 @@ fn serve(mut session: Session<Msg>, app: App) -> Result<(), Box<dyn Error>> {
 
 fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error> {
     resize(&mut app, session.caps());
-    let mut view = ViewState::new(&app, Layout::for_host(session.caps()));
-    let mut sf = open_surface(session, &app, &view)?;
+    let host = Host::of(session.caps());
+    let mut sf = open_surface(session, &app, host)?;
     let mut reopens = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let input = session.next(view.frame_left(Instant::now()))?;
-        let toggle = matches!(input, Some(Input::Msg(Msg::ToggleList, _)));
+        let input = session.next(None)?;
+        let glide = glides(input.as_ref(), session.caps());
         let effect = match input {
             None => {
                 let rows = app.rows;
@@ -348,15 +347,19 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
-        let moved = view.advance(&app, toggle, session.caps().reduce_motion, Instant::now());
-        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, &view, effect, moved))? {
+        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, host, effect, glide))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
             }
             reopens += 1;
-            sf = open_surface(session, &app, &view)?;
+            sf = open_surface(session, &app, host)?;
         }
     }
+}
+
+// Only a Files click slides the panes; a search or a note shows at once.
+fn glides(input: Option<&Input<Msg>>, caps: &Capabilities) -> bool {
+    matches!(input, Some(Input::Msg(Msg::ToggleList, _))) && !caps.reduce_motion
 }
 
 fn surface_lost(shown: Result<(), tern_sdk::Error>) -> Result<bool, tern_sdk::Error> {
@@ -415,9 +418,9 @@ fn wake_on_winch(waker: Option<Waker>) {
 fn open_surface(
     session: &mut Session<Msg>,
     app: &App,
-    view: &ViewState,
+    host: Host,
 ) -> Result<Surface, tern_sdk::Error> {
-    let options = match view.layout {
+    let options = match host.layout {
         Layout::Split => SurfaceOptions::screen(),
         Layout::Row => SurfaceOptions::inline(),
     };
@@ -430,11 +433,11 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
-        if view.layout == Layout::Row {
+        if host.layout == Layout::Row {
             session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
         }
     }
-    session.render(sf, view.build(app))?;
+    session.render(sf, host.view(app, false))?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;
     Ok(sf)
@@ -444,20 +447,20 @@ fn apply(
     session: &mut Session<Msg>,
     sf: Surface,
     app: &App,
-    view: &ViewState,
+    host: Host,
     effect: Effect,
-    moved: bool,
+    glide: bool,
 ) -> Result<(), tern_sdk::Error> {
-    if moved || matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
-        session.render(sf, view.build(app))?;
+    if matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
+        session.render(sf, host.view(app, glide))?;
     }
     if matches!(effect, Effect::Top | Effect::Search) {
-        if view.layout == Layout::Split
+        if host.layout == Layout::Split
             && !app.narrow()
             && session.caps().has_feature(feature::SCROLL)
         {
             // Navigation starts the newly shown content at the top, not its sibling.
-            let target = if view.list_visible()
+            let target = if !app.list_collapsed()
                 && (effect == Effect::Search || app.screen == app::Screen::List)
             {
                 "main.split.list"
@@ -477,7 +480,180 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use tern_sdk::term::Terminal;
+
     use super::*;
+
+    // A host in memory: it answers the hello, acks each frame and keeps it.
+    #[derive(Default)]
+    struct Wire {
+        input: VecDeque<Vec<u8>>,
+        frames: Vec<String>,
+    }
+
+    struct Host {
+        wire: Rc<RefCell<Wire>>,
+        hello: String,
+    }
+
+    fn message(verb: char, body: &str) -> Vec<u8> {
+        format!("\x1b_tsp;{verb};{body}\x1b\\").into_bytes()
+    }
+
+    fn field<'a>(json: &'a str, name: &str) -> &'a str {
+        let value = json.split_once(name).map_or("", |(_, rest)| rest);
+        value.split([',', '}']).next().unwrap_or("")
+    }
+
+    impl Terminal for Host {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let mut wire = self.wire.borrow_mut();
+            for sent in String::from_utf8_lossy(bytes).split("\x1b_tsp;").skip(1) {
+                let sent = sent.split('\x1b').next().unwrap_or("");
+                if sent.starts_with("q;") {
+                    wire.input.push_back(message('r', &self.hello));
+                } else if let Some(frame) = sent.strip_prefix("f;") {
+                    let (sf, s) = (field(frame, "\"sf\":"), field(frame, "\"s\":"));
+                    let ack = format!(r#"{{"ev":"ack","sf":{sf},"s":{s}}}"#);
+                    wire.input.push_back(message('e', &ack));
+                    wire.frames.push(frame.to_owned());
+                }
+            }
+            Ok(())
+        }
+
+        fn read(&mut self, buf: &mut [u8], _: Option<Duration>) -> io::Result<Option<usize>> {
+            let Some(mut bytes) = self.wire.borrow_mut().input.pop_front() else {
+                return Ok(None);
+            };
+            let rest = bytes.split_off(bytes.len().min(buf.len()));
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            if !rest.is_empty() {
+                self.wire.borrow_mut().input.push_front(rest);
+            }
+            Ok(Some(bytes.len()))
+        }
+    }
+
+    struct Bench {
+        session: Session<Msg>,
+        wire: Rc<RefCell<Wire>>,
+        sf: Surface,
+        host: view::Host,
+        app: App,
+    }
+
+    impl Bench {
+        fn new(kinds: &str, app: App) -> Bench {
+            let wire = Rc::new(RefCell::new(Wire::default()));
+            let hello = format!(
+                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll"],"credits":2,"cols":200}}"#
+            );
+            let term = Host {
+                wire: Rc::clone(&wire),
+                hello,
+            };
+            let mut options = Options::new();
+            options.record = None;
+            let mut session = Session::with_terminal(term, options)
+                .expect("handshake")
+                .expect("a TSP host");
+            let host = view::Host::of(session.caps());
+            let sf = open_surface(&mut session, &app, host).expect("surface");
+            let mut bench = Bench {
+                session,
+                wire,
+                sf,
+                host,
+                app,
+            };
+            // The frames that open the surface are not under test.
+            bench.turn(None);
+            bench
+        }
+
+        // One pass of the run loop for an event of the host; the frames it sent.
+        fn turn(&mut self, event: Option<&str>) -> Vec<String> {
+            if let Some(event) = event {
+                self.wire.borrow_mut().input.push_back(message('e', event));
+            }
+            let input = self.session.next(Some(Duration::ZERO)).expect("input");
+            let glide = glides(input.as_ref(), self.session.caps());
+            let effect = match input {
+                Some(Input::Msg(msg, _)) => self.app.update(msg),
+                _ => Effect::Nothing,
+            };
+            apply(
+                &mut self.session,
+                self.sf,
+                &self.app,
+                self.host,
+                effect,
+                glide,
+            )
+            .expect("frame");
+            // Drain the acks, as the next wait of the loop does.
+            assert!(matches!(self.session.next(Some(Duration::ZERO)), Ok(None)));
+            std::mem::take(&mut self.wire.borrow_mut().frames)
+        }
+    }
+
+    fn reading() -> App {
+        let paths = ["a b/ünï/x.md", "a b/y.md", "z.md"].map(String::from);
+        let mut app = App::new(Vault::from_paths(PathBuf::from("/notes/brain"), paths));
+        app.cols = 200;
+        app.update(Msg::OpenNote("a b/ünï/x.md".into()));
+        app
+    }
+
+    const FILES: &str = r#"{"ev":"action","sf":"s1","id":"dock.bar.files","act":"click"}"#;
+
+    #[test]
+    fn a_files_click_sends_one_frame_and_tern_slides_the_panes() {
+        let mut bench = Bench::new(r#""split""#, reading());
+        let [close] = &bench.turn(Some(FILES))[..] else {
+            panic!("closing the list must be one frame");
+        };
+        assert!(close.contains(r#"["set","main",{"transitionMs":200}]"#));
+        assert!(close.contains(r#"["del","main.split.list"]"#) && close.contains("[1.0]"));
+        assert!(bench.turn(None).is_empty());
+        let [open] = &bench.turn(Some(FILES))[..] else {
+            panic!("a second click, even mid-slide, must be one frame");
+        };
+        assert!(open.contains(r#"["add","main.split.list""#) && open.contains("[0.25,0.75]"));
+        assert!(!open.contains("transitionMs"));
+        assert!(bench.turn(None).is_empty());
+    }
+
+    #[test]
+    fn reduce_motion_changes_the_panes_at_once() {
+        let mut bench = Bench::new(r#""split""#, reading());
+        assert!(
+            bench
+                .turn(Some(r#"{"ev":"motion","reduce":true}"#))
+                .is_empty()
+        );
+        let [close] = &bench.turn(Some(FILES))[..] else {
+            panic!("closing the list must be one frame");
+        };
+        assert!(close.contains(r#"["del","main.split.list"]"#));
+        assert!(!close.contains("transitionMs"));
+    }
+
+    #[test]
+    fn a_host_without_split_toggles_the_row_at_once() {
+        let mut bench = Bench::new(r#""row""#, reading());
+        let [close] = &bench.turn(Some(FILES))[..] else {
+            panic!("closing the list must be one frame");
+        };
+        assert!(close.contains(r#"["del","main.split"]"#));
+        assert!(!close.contains("transition") && !bench.session.caps().reduce_motion);
+    }
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_args(args.iter().map(OsString::from))
