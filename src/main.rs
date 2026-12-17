@@ -314,7 +314,6 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
     let mut last_error: Option<String> = None;
     loop {
         let input = session.next(None)?;
-        let glide = glides(input.as_ref(), session.caps());
         let effect = match input {
             None => {
                 let rows = app.rows;
@@ -342,12 +341,14 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
                 last_error = Some(error.msg);
                 Effect::Nothing
             }
+            // The glide duration follows Reduce Motion before the next click.
+            Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
             Some(Input::Event(_) | Input::Clipboard(_)) => Effect::Nothing,
         };
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
-        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, host, effect, glide))? {
+        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, host, effect))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
             }
@@ -355,11 +356,6 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             sf = open_surface(session, &app, host)?;
         }
     }
-}
-
-// Only a Files click slides the panes; a search or a note shows at once.
-fn glides(input: Option<&Input<Msg>>, caps: &Capabilities) -> bool {
-    matches!(input, Some(Input::Msg(Msg::ToggleList, _))) && !caps.reduce_motion
 }
 
 fn surface_lost(shown: Result<(), tern_sdk::Error>) -> Result<bool, tern_sdk::Error> {
@@ -437,7 +433,7 @@ fn open_surface(
             session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
         }
     }
-    session.render(sf, host.view(app, false))?;
+    session.render(sf, host.view(app, session.caps().reduce_motion))?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;
     Ok(sf)
@@ -449,10 +445,10 @@ fn apply(
     app: &App,
     host: Host,
     effect: Effect,
-    glide: bool,
 ) -> Result<(), tern_sdk::Error> {
     if matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
-        session.render(sf, host.view(app, glide))?;
+        let still = session.caps().reduce_motion;
+        session.render(sf, host.view(app, still))?;
     }
     if matches!(effect, Effect::Top | Effect::Search) {
         if host.layout == Layout::Split
@@ -546,6 +542,7 @@ mod tests {
         sf: Surface,
         host: view::Host,
         app: App,
+        opened: Vec<String>,
     }
 
     impl Bench {
@@ -571,9 +568,9 @@ mod tests {
                 sf,
                 host,
                 app,
+                opened: Vec::new(),
             };
-            // The frames that open the surface are not under test.
-            bench.turn(None);
+            bench.opened = bench.turn(None);
             bench
         }
 
@@ -583,20 +580,12 @@ mod tests {
                 self.wire.borrow_mut().input.push_back(message('e', event));
             }
             let input = self.session.next(Some(Duration::ZERO)).expect("input");
-            let glide = glides(input.as_ref(), self.session.caps());
             let effect = match input {
                 Some(Input::Msg(msg, _)) => self.app.update(msg),
+                Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
                 _ => Effect::Nothing,
             };
-            apply(
-                &mut self.session,
-                self.sf,
-                &self.app,
-                self.host,
-                effect,
-                glide,
-            )
-            .expect("frame");
+            apply(&mut self.session, self.sf, &self.app, self.host, effect).expect("frame");
             // Drain the acks, as the next wait of the loop does.
             assert!(matches!(self.session.next(Some(Duration::ZERO)), Ok(None)));
             std::mem::take(&mut self.wire.borrow_mut().frames)
@@ -614,12 +603,14 @@ mod tests {
     const FILES: &str = r#"{"ev":"action","sf":"s1","id":"dock.bar.files","act":"click"}"#;
 
     #[test]
-    fn a_files_click_sends_one_frame_and_tern_slides_the_panes() {
+    fn a_files_click_is_one_frame_with_the_glide_already_set() {
         let mut bench = Bench::new(r#""split""#, reading());
+        assert!(bench.opened.concat().contains(r#""transitionMs":200"#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
-        assert!(close.contains(r#"["set","main",{"transitionMs":200}]"#));
+        // The host holds the duration from before the click.
+        assert!(!close.contains("transitionMs"));
         assert!(close.contains(r#"["del","main.split.list"]"#) && close.contains("[1.0]"));
         assert!(bench.turn(None).is_empty());
         let [open] = &bench.turn(Some(FILES))[..] else {
@@ -631,13 +622,12 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_changes_the_panes_at_once() {
+    fn reduce_motion_stops_the_glide_before_the_next_click() {
         let mut bench = Bench::new(r#""split""#, reading());
-        assert!(
-            bench
-                .turn(Some(r#"{"ev":"motion","reduce":true}"#))
-                .is_empty()
-        );
+        let [still] = &bench.turn(Some(r#"{"ev":"motion","reduce":true}"#))[..] else {
+            panic!("Reduce Motion must reach the host at once");
+        };
+        assert!(still.contains(r#"["set","main",{"transitionMs":0}]"#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
@@ -646,13 +636,16 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_split_toggles_the_row_at_once() {
+    fn a_host_without_split_glides_the_row_too() {
         let mut bench = Bench::new(r#""row""#, reading());
+        assert!(bench.opened.concat().contains(r#""transitionMs":200"#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
         assert!(close.contains(r#"["del","main.split"]"#));
-        assert!(!close.contains("transition") && !bench.session.caps().reduce_motion);
+        // The note keeps its motionKey out of the row, so it slides over.
+        assert!(close.contains(r#""main.pane""#) && close.contains(r#""motionKey":"note""#));
+        assert!(!close.contains("transitionMs"));
     }
 
     #[test]
@@ -663,10 +656,9 @@ mod tests {
         let middle = r#"{"ev":"select","sf":"s1","id":"main.head","item":"/a b"}"#;
         let frames = bench.turn(Some(middle));
         assert_eq!(bench.app.dir, "a b");
-        // The hidden list comes back at that folder, at once.
+        // The hidden list comes back at that folder.
         assert!(frames[0].contains(r#"["add","main.split.list""#));
         assert!(frames[0].contains(r#""label":"ünï/""#) && frames[0].contains("y.md"));
-        assert!(frames[0].contains(r#"["set","main",{"transitionMs":0}]"#));
         let root = r#"{"ev":"select","sf":"s1","id":"main.head","item":"/"}"#;
         let frames = bench.turn(Some(root));
         assert_eq!(bench.app.dir, "");

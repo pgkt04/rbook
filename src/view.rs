@@ -79,75 +79,74 @@ impl Host {
         }
     }
 
-    // `glide` asks Tern to slide the panes into this view rather than jump.
-    pub fn view(self, app: &App, glide: bool) -> View<Msg> {
-        View::new().main(main(app, self, glide)).dock(dock(app))
+    // `still` is Reduce Motion: the panes then jump instead of gliding.
+    pub fn view(self, app: &App, still: bool) -> View<Msg> {
+        View::new().main(main(app, self, still)).dock(dock(app))
     }
 }
 
-fn main(app: &App, host: Host, glide: bool) -> Node<Msg> {
+fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
     let mut col = ui::col().child(head(app, host));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
     }
     if app.narrow() {
-        match app.screen {
+        return match app.screen {
             Screen::List => col.child(list_body(app)),
             Screen::Note => col.children(note_body(app)),
         }
-        .into()
-    } else if host.layout == Layout::Row && app.list_collapsed() {
-        col.children(note_body(app)).into()
-    } else {
-        let basis = if app.text_search() {
-            HITS_BASIS
-        } else {
-            LIST_BASIS
-        };
-        let pane = ui::col()
-            .key("pane")
-            .prop("motionKey", "note")
-            .children(note_body(app));
-        match host.layout {
-            Layout::Split => {
-                let split = ui::split().key("split").h(split_h(app)).grow(1.0);
-                // Keep the note in its scrolling pane; no list means no handle.
-                let split = if app.list_collapsed() {
-                    split.sizes(vec![1.0])
-                } else {
-                    split.sizes(vec![basis, 1.0 - basis]).child(list_body(app))
-                };
-                // Program frames stutter over a network: Tern moves the panes
-                // that carry a motionKey itself, from this one frame. 0 jumps.
-                col.prop("transition", "layout")
-                    .prop("transitionMs", if glide { GLIDE_MS } else { 0 })
-                    .child(split.child(pane))
-            }
-            Layout::Row => {
-                let max_ch = if app.text_search() {
-                    HITS_MAX_CH
-                } else {
-                    LIST_MAX_CH
-                };
-                let side = ui::col()
-                    .key("side")
-                    .role(SIDE)
-                    .basis(basis)
-                    .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
-                    .shrink(0.0)
-                    .child(list_body(app));
-                col.child(
-                    ui::row()
-                        .key("split")
-                        .align("start")
-                        .gap("md")
-                        .child(side)
-                        .child(pane.basis(0.0).grow(1.0)),
-                )
-            }
-        }
-        .into()
+        .into();
     }
+    let basis = if app.text_search() {
+        HITS_BASIS
+    } else {
+        LIST_BASIS
+    };
+    let pane = ui::col()
+        .key("pane")
+        .prop("motionKey", "note")
+        .children(note_body(app));
+    // The host glides the panes that carry a motionKey from one frame. The
+    // duration stays put: one set in the frame it should animate came too late.
+    let col = col
+        .prop("transition", "layout")
+        .prop("transitionMs", if still { 0 } else { GLIDE_MS });
+    match host.layout {
+        Layout::Split => {
+            let split = ui::split().key("split").h(split_h(app)).grow(1.0);
+            // Keep the note in its scrolling pane; no list means no handle.
+            let split = if app.list_collapsed() {
+                split.sizes(vec![1.0])
+            } else {
+                split.sizes(vec![basis, 1.0 - basis]).child(list_body(app))
+            };
+            col.child(split.child(pane))
+        }
+        Layout::Row if app.list_collapsed() => col.child(pane),
+        Layout::Row => {
+            let max_ch = if app.text_search() {
+                HITS_MAX_CH
+            } else {
+                LIST_MAX_CH
+            };
+            let side = ui::col()
+                .key("side")
+                .role(SIDE)
+                .basis(basis)
+                .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
+                .shrink(0.0)
+                .child(list_body(app));
+            col.child(
+                ui::row()
+                    .key("split")
+                    .align("start")
+                    .gap("md")
+                    .child(side)
+                    .child(pane.basis(0.0).grow(1.0)),
+            )
+        }
+    }
+    .into()
 }
 
 // Tern sizes a split to its content, so a tall note made main scroll both panes.
@@ -911,7 +910,7 @@ mod tests {
             app.find = Find::Text;
             app.query = query.into();
             let v = Host::of(&caps).view(&app, false);
-            assert!(v.regions()[0].unwrap().props().get("transition").is_none());
+            assert_eq!(v.regions()[0].unwrap().props()["transition"], "layout");
             let row = find(v.regions()[0].unwrap(), "split").unwrap();
             assert_eq!(row.kind(), "row");
             let side = &row.child_nodes()[0];
@@ -992,19 +991,18 @@ mod tests {
         let mut a = with_note(app(200));
         let open = tern().view(&a, false);
         a.update(Msg::ToggleList);
-        let closed = tern().view(&a, true);
+        let closed = tern().view(&a, false);
         assert_eq!(
             changes(&open, &closed),
             [
                 "del main.split.list",
                 "set dock.bar.files on=false",
-                "set main transitionMs=200",
                 "set main.split sizes=[1.0]",
             ]
         );
         // A second click mid-slide is again one frame; Tern starts from what it shows.
         a.update(Msg::ToggleList);
-        let reopened = tern().view(&a, true);
+        let reopened = tern().view(&a, false);
         assert_eq!(
             changes(&closed, &reopened),
             [
@@ -1014,9 +1012,24 @@ mod tests {
             ]
         );
         assert_eq!(
-            changes(&reopened, &tern().view(&a, false)),
+            changes(&reopened, &tern().view(&a, true)),
             ["set main transitionMs=0"]
         );
+    }
+
+    #[test]
+    fn a_hidden_row_list_keeps_the_note_in_its_sliding_pane() {
+        let mut a = with_note(app(200));
+        let row = Host::of(&Capabilities::default());
+        for hidden in [false, true] {
+            let v = row.view(&a, false);
+            let main = v.regions()[0].unwrap();
+            let pane = find(main, "pane").expect("pane");
+            assert_eq!(pane.props()["motionKey"], "note");
+            assert!(find(pane, "doc").is_some());
+            assert_eq!(find(main, "split").is_none(), hidden);
+            a.update(Msg::ToggleList);
+        }
     }
 
     #[test]
@@ -1025,7 +1038,7 @@ mod tests {
         for hidden in [false, true] {
             let (main, _) = regions(&a);
             assert_eq!(main.props()["transition"], "layout");
-            assert_eq!(main.props()["transitionMs"], 0);
+            assert_eq!(main.props()["transitionMs"], 200);
             let split = find(&main, "split").expect("split");
             let keys: Vec<&str> = split
                 .child_nodes()
@@ -1050,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_or_a_narrow_pane_never_slides() {
+    fn the_glide_duration_never_rides_in_a_frame_and_a_narrow_pane_never_slides() {
         let mut a = with_note(app(200));
         a.update(Msg::ToggleList);
         let hidden = tern().view(&a, false);
