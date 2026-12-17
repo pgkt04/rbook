@@ -34,6 +34,9 @@ impl Tui {
         if self.app.narrow() {
             self.panes.title = head;
         }
+        if self.headline().is_none() {
+            self.panes.trail = head;
+        }
         self.body(buf, body);
         if let Some(position) = self.position() {
             let (_, corner) = cut_right(self.panes.title, columns(position.width() + 1));
@@ -180,10 +183,18 @@ impl Tui {
         self.doc = Some(doc);
     }
 
-    fn head(&self) -> Line<'_> {
+    // The note whose title the head shows in place of the trail.
+    fn headline(&self) -> Option<&Note> {
         match (self.app.screen, &self.app.note) {
-            (Screen::Note, Some(note)) if self.app.narrow() && !self.typing => title_line(note),
-            _ => Line::styled(view::breadcrumb(&self.app), MUTED),
+            (Screen::Note, Some(note)) if self.app.narrow() && !self.typing => Some(note),
+            _ => None,
+        }
+    }
+
+    fn head(&self) -> Line<'_> {
+        match self.headline() {
+            Some(note) => title_line(note),
+            None => Line::styled(view::breadcrumb(&self.app), MUTED),
         }
     }
 

@@ -24,10 +24,12 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use tern_sdk::Key;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Effect, Find, Msg, NoteLink, Screen};
 use crate::search::TextHit;
 use crate::vault::Entry;
+use crate::view;
 
 const ACCENT: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const FOLDER: Style = Style::new().fg(Color::Cyan);
@@ -173,6 +175,7 @@ struct Panes {
     list: Rect,
     note: Rect,
     title: Rect,
+    trail: Rect,
 }
 
 struct Doc {
@@ -356,6 +359,12 @@ impl Tui {
 
     fn pointer(&self, mouse: &MouseEvent) -> Command {
         let at = Position::new(mouse.column, mouse.row);
+        if self.panes.trail.contains(at) {
+            return match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.crumb(at.x),
+                _ => Command::Nothing,
+            };
+        }
         let (target, area) = if self.panes.list.contains(at) {
             (Target::Rows, self.panes.list)
         } else if !self.panes.note.contains(at) {
@@ -384,6 +393,20 @@ impl Tui {
             }
             _ => Command::Nothing,
         }
+    }
+
+    // A click on a folder of the trail opens it; the last one is already open.
+    fn crumb(&self, column: u16) -> Command {
+        let steps = view::trail(&self.app);
+        let mut start = usize::from(self.panes.trail.x);
+        for step in &steps[..steps.len() - 1] {
+            let end = start + step.label.width();
+            if (start..end).contains(&usize::from(column)) {
+                return Command::Send(Msg::OpenDir(step.path.clone()));
+            }
+            start = end + view::TRAIL_SEP.width();
+        }
+        Command::Nothing
     }
 
     fn open(&self, target: Target) -> Command {

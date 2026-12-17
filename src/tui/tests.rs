@@ -797,6 +797,26 @@ fn note_keys_scroll_toggle_links_and_switch_panes() {
 }
 
 #[test]
+fn a_click_on_a_folder_of_the_trail_opens_it() {
+    let fixture = Fixture::new("trail");
+    let mut tui = fixture.tui();
+    let _ = tui.apply(Command::Send(Msg::OpenDir("archive/old".into())));
+    let root = fixture.0.file_name().expect("name").to_string_lossy();
+    let head = format!("{root} / archive / old");
+    assert_eq!(screen(&mut tui, 100, 12)[0], head);
+    let column = |text: &str| u16::try_from(head.find(text).expect("crumb")).expect("column");
+    let click = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut tui, click, column("old"), 0);
+    mouse(&mut tui, click, column("/ archive"), 0);
+    assert_eq!(tui.app.dir, "archive/old");
+    mouse(&mut tui, click, column("archive") + 6, 0);
+    assert_eq!(tui.app.dir, "archive");
+    screen(&mut tui, 100, 12);
+    mouse(&mut tui, click, 0, 0);
+    assert_eq!(tui.app.dir, "");
+}
+
+#[test]
 fn clicks_open_rows_and_links_and_the_wheel_scrolls_the_pane_under_it() {
     let fixture = Fixture::new("mouse");
     let mut tui = fixture.tui();

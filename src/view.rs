@@ -9,6 +9,7 @@ use crate::vault::{self, Entry};
 
 pub const SEARCH: &str = "dock.find-row.search";
 pub const TOP: &str = "main.head";
+pub const TRAIL_SEP: &str = " / ";
 
 pub const LIST_BASIS: f64 = 0.25;
 pub const LIST_MAX_CH: f64 = 32.0;
@@ -19,6 +20,8 @@ const HITS: &str = "rbook.hits";
 const HITS_BASIS: f64 = 0.45;
 const HITS_MAX_CH: f64 = 60.0;
 const GLIDE_MS: u32 = 200;
+const WIDE_CRUMBS: u32 = 6;
+const NARROW_CRUMBS: u32 = 3;
 
 pub const STICKY_STYLE: &str = r#"
 [data-role="rbook.side"] {
@@ -61,6 +64,7 @@ pub enum Layout {
 #[derive(Clone, Copy)]
 pub struct Host {
     pub layout: Layout,
+    crumbs: bool,
 }
 
 impl Host {
@@ -71,6 +75,7 @@ impl Host {
             } else {
                 Layout::Row
             },
+            crumbs: caps.has_kind(kind::BREADCRUMB),
         }
     }
 
@@ -81,7 +86,7 @@ impl Host {
 }
 
 fn main(app: &App, host: Host, glide: bool) -> Node<Msg> {
-    let mut col = ui::col().child(head(app));
+    let mut col = ui::col().child(head(app, host));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
     }
@@ -153,17 +158,64 @@ fn split_h(app: &App) -> ui::Extent {
     ui::Extent::Ch((lines * app.cell_h / app.cell_w).floor())
 }
 
-fn head(app: &App) -> Node<Msg> {
+fn head(app: &App, host: Host) -> Node<Msg> {
     match (app.screen, &app.note) {
-        (Screen::Note, Some(note)) if app.narrow() => ui::text(vec![
-            ui::span(note.title.clone()).style("strong"),
-            ui::span("  "),
-            ui::span(note.path.clone()).style("path"),
-        ])
-        .key("head")
-        .into(),
-        _ => ui::text(breadcrumb(app)).key("head").tone("muted").into(),
+        (Screen::Note, Some(note)) if app.narrow() => {
+            let mut steps = steps(app, vault::parent(&note.path));
+            steps.push(Step {
+                path: note.path.clone(),
+                label: vault::name(&note.path).to_owned(),
+            });
+            let title = ui::text(vec![ui::span(note.title.clone()).style("strong")]);
+            ui::row()
+                .key("head")
+                .gap("sm")
+                .align("center")
+                .wrap(true)
+                .child(title.key("title"))
+                .child(crumbs(&steps, "trail", app, host))
+                .into()
+        }
+        _ => crumbs(&trail(app), "head", app, host),
     }
+}
+
+// Every step but the last opens its folder. A crumb's id is "/" and the path:
+// never empty, and never a node's id, where a select would go first.
+fn crumbs(steps: &[Step], key: &str, app: &App, host: Host) -> Node<Msg> {
+    if host.crumbs {
+        let items: Vec<ui::Crumb> = steps
+            .iter()
+            .map(|step| ui::Crumb::new(format!("/{}", step.path), step.label.clone()))
+            .collect();
+        let max = if app.narrow() {
+            NARROW_CRUMBS
+        } else {
+            WIDE_CRUMBS
+        };
+        return ui::breadcrumb()
+            .key(key)
+            .variant(ui::BreadcrumbVariant::Path)
+            .max(max)
+            .items(items)
+            .on_select(|id| Msg::OpenDir(id.strip_prefix('/').unwrap_or(id).to_owned()))
+            .into();
+    }
+    let last = steps.len() - 1;
+    let mut row = ui::row().key(key).gap("xs").align("center").wrap(true);
+    for (i, step) in steps.iter().enumerate() {
+        let crumb = ui::button(step.label.clone())
+            .key(format!("c{i}"))
+            .variant("quiet")
+            .size("sm");
+        row = if i == last {
+            row.child(crumb.disabled(true))
+        } else {
+            row.child(crumb.on_click(Msg::OpenDir(step.path.clone())))
+                .child(muted(&format!("s{i}"), "/"))
+        };
+    }
+    row.into()
 }
 
 fn root_name(app: &App) -> String {
@@ -178,15 +230,37 @@ pub fn notice(version: &str) -> String {
     format!("rbook {version} is available: run `rbook update`")
 }
 
+pub struct Step {
+    pub path: String,
+    pub label: String,
+}
+
+// The listed folder's ancestors from the vault root down, itself last.
+pub fn trail(app: &App) -> Vec<Step> {
+    steps(app, &app.dir)
+}
+
+fn steps(app: &App, dir: &str) -> Vec<Step> {
+    let mut steps = vec![Step {
+        path: String::new(),
+        label: root_name(app),
+    }];
+    for name in dir.split('/').filter(|s| !s.is_empty()) {
+        let path = match steps.last() {
+            Some(up) if !up.path.is_empty() => format!("{}/{name}", up.path),
+            _ => name.to_owned(),
+        };
+        steps.push(Step {
+            path,
+            label: name.to_owned(),
+        });
+    }
+    steps
+}
+
 pub fn breadcrumb(app: &App) -> String {
-    let mut parts = vec![root_name(app)];
-    parts.extend(
-        app.dir
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-    );
-    parts.join(" / ")
+    let labels: Vec<String> = trail(app).into_iter().map(|step| step.label).collect();
+    labels.join(TRAIL_SEP)
 }
 
 pub fn stem(path: &str) -> &str {
@@ -464,11 +538,7 @@ mod tests {
     }
 
     fn regions(app: &App) -> (Node<Msg>, Node<Msg>) {
-        let caps = Capabilities {
-            kinds: vec![kind::SPLIT.into()],
-            ..Default::default()
-        };
-        let v = Host::of(&caps).view(app, false);
+        let v = tern().view(app, false);
         let [main, dock, _] = v.regions();
         (main.cloned().expect("main"), dock.cloned().expect("dock"))
     }
@@ -717,11 +787,116 @@ mod tests {
         assert_eq!(files.kind(), "list");
         assert_eq!(files.props()["role"], LIST);
         assert!(find(note, "doc").is_some());
-        assert_eq!(main.child_nodes()[0].props()["text"], "brain");
+        assert_eq!(crumbs(&main.child_nodes()[0]), [("/", "brain")]);
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
         assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
         let files = find(bar(&dock), "files").expect("files");
         assert_eq!(files.props()["on"], true);
+    }
+
+    fn crumbs(trail: &Node<Msg>) -> Vec<(&str, &str)> {
+        assert_eq!(trail.kind(), kind::BREADCRUMB);
+        trail.props()["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|crumb| {
+                let text = |name| crumb[name].as_str().unwrap_or("");
+                (text("id"), text("label"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_head_is_a_trail_of_folders_from_the_vault_root() {
+        let mut a = app(200);
+        a.dir = "my notes/ünï cödé 日本/deep".into();
+        assert_eq!(breadcrumb(&a), "brain / my notes / ünï cödé 日本 / deep");
+        let (main, _) = regions(&a);
+        let head = &main.child_nodes()[0];
+        assert_eq!(key(head), "head");
+        assert_eq!(head.props()["variant"], "path");
+        assert_eq!(head.props()["max"], 6);
+        assert_eq!(
+            crumbs(head),
+            [
+                ("/", "brain"),
+                ("/my notes", "my notes"),
+                ("/my notes/ünï cödé 日本", "ünï cödé 日本"),
+                ("/my notes/ünï cödé 日本/deep", "deep"),
+            ]
+        );
+        let paths: Vec<String> = trail(&a).into_iter().map(|step| step.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "",
+                "my notes",
+                "my notes/ünï cödé 日本",
+                "my notes/ünï cödé 日本/deep"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vault_at_the_file_system_root_still_has_a_root_crumb() {
+        let mut a = App::new(Vault::from_paths(PathBuf::from("/"), ["a/x.md".to_owned()]));
+        a.dir = "a".into();
+        assert_eq!(breadcrumb(&a), "rbook / a");
+        let (main, _) = regions(&a);
+        assert_eq!(
+            crumbs(&main.child_nodes()[0]),
+            [("/", "rbook"), ("/a", "a")]
+        );
+    }
+
+    #[test]
+    fn a_narrow_note_heads_its_title_with_the_trail_to_its_file() {
+        let (main, _) = regions(&with_note(app(40)));
+        let head = &main.child_nodes()[0];
+        assert_eq!((head.kind(), key(head)), ("row", "head"));
+        let [title, trail] = head.child_nodes() else {
+            panic!("the head must be the title and the trail");
+        };
+        assert_eq!(title.props()["spans"][0]["t"], "x");
+        assert_eq!(trail.props()["max"], 3);
+        assert_eq!(
+            crumbs(trail),
+            [("/", "brain"), ("/a", "a"), ("/a/x.md", "x.md")]
+        );
+    }
+
+    #[test]
+    fn a_host_without_breadcrumb_gets_a_button_per_folder() {
+        let mut a = app(200);
+        a.dir = "a/b c".into();
+        let v = Host::of(&Capabilities::default()).view(&a, false);
+        let head = &v.regions()[0].expect("main").child_nodes()[0];
+        assert_eq!((head.kind(), key(head)), ("row", "head"));
+        let parts: Vec<(&str, &str, &str)> = head
+            .child_nodes()
+            .iter()
+            .map(|n| (key(n), n.kind(), n.props()["text"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("c0", "button", "brain"),
+                ("s0", "text", "/"),
+                ("c1", "button", "a"),
+                ("s1", "text", "/"),
+                ("c2", "button", "b c"),
+            ]
+        );
+        let off = |n: &Node<Msg>| n.props().get("disabled").is_some();
+        let here: Vec<bool> = head.child_nodes().iter().map(off).collect();
+        assert_eq!(here, [false, false, false, false, true]);
+        a.dir.clear();
+        let v = Host::of(&Capabilities::default()).view(&a, false);
+        let [root] = v.regions()[0].expect("main").child_nodes()[0].child_nodes() else {
+            panic!("the root alone is where the list is");
+        };
+        assert!(off(root));
     }
 
     #[test]
@@ -807,7 +982,7 @@ mod tests {
 
     fn tern() -> Host {
         Host::of(&Capabilities {
-            kinds: vec![kind::SPLIT.into()],
+            kinds: vec![kind::SPLIT.into(), kind::BREADCRUMB.into()],
             ..Default::default()
         })
     }
@@ -914,7 +1089,7 @@ mod tests {
         a.links_open = true;
         let (main, _) = regions(&a);
         let kinds: Vec<&str> = main.child_nodes().iter().map(Node::kind).collect();
-        assert_eq!(kinds, ["text", "list", "md"]);
+        assert_eq!(kinds, ["row", "list", "md"]);
         let links = &main.child_nodes()[1];
         assert_eq!(links.child_nodes()[1].props()["disabled"], true);
         assert!(links.child_nodes()[0].props().get("disabled").is_none());

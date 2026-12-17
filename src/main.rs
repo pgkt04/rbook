@@ -655,6 +655,36 @@ mod tests {
         assert!(!close.contains("transition") && !bench.session.caps().reduce_motion);
     }
 
+    #[test]
+    fn a_crumb_opens_its_folder_in_the_list() {
+        let mut bench = Bench::new(r#""split","breadcrumb""#, reading());
+        assert_eq!(bench.app.dir, "a b/ünï");
+        bench.turn(Some(FILES));
+        let middle = r#"{"ev":"select","sf":"s1","id":"main.head","item":"/a b"}"#;
+        let frames = bench.turn(Some(middle));
+        assert_eq!(bench.app.dir, "a b");
+        // The hidden list comes back at that folder, at once.
+        assert!(frames[0].contains(r#"["add","main.split.list""#));
+        assert!(frames[0].contains(r#""label":"ünï/""#) && frames[0].contains("y.md"));
+        assert!(frames[0].contains(r#"["set","main",{"transitionMs":0}]"#));
+        let root = r#"{"ev":"select","sf":"s1","id":"main.head","item":"/"}"#;
+        let frames = bench.turn(Some(root));
+        assert_eq!(bench.app.dir, "");
+        assert!(frames[0].contains(r#""label":"a b/""#) && frames[0].contains("z.md"));
+    }
+
+    #[test]
+    fn a_host_without_breadcrumb_opens_folders_from_buttons() {
+        let mut bench = Bench::new(r#""row""#, reading());
+        let middle = r#"{"ev":"action","sf":"s1","id":"main.head.c1","act":"click"}"#;
+        let frames = bench.turn(Some(middle));
+        assert_eq!(bench.app.dir, "a b");
+        assert!(frames[0].contains(r#""label":"ünï/""#));
+        let root = r#"{"ev":"action","sf":"s1","id":"main.head.c0","act":"click"}"#;
+        bench.turn(Some(root));
+        assert_eq!(bench.app.dir, "");
+    }
+
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_args(args.iter().map(OsString::from))
     }

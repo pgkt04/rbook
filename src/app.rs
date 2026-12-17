@@ -193,7 +193,10 @@ impl App {
     fn apply(&mut self, msg: Msg) -> Effect {
         match msg {
             Msg::OpenDir(dir) => {
+                // A crumb asks for a folder while the list is hidden or shows a search.
                 self.dir = dir;
+                self.query.clear();
+                self.list_hidden = false;
                 self.screen = Screen::List;
                 Effect::Top
             }
@@ -507,6 +510,21 @@ mod tests {
         assert_eq!(app.update(Msg::Up), Effect::Top);
         assert_eq!(app.dir, "");
         assert_eq!(app.update(Msg::Up), Effect::Nothing);
+    }
+
+    #[test]
+    fn opening_a_folder_shows_it_in_the_list_whatever_hid_it() {
+        let mut app = app(&["x/y/a.md", "b.md"]);
+        app.resize(120, Some(8.0));
+        app.update(Msg::OpenNote("x/y/a.md".into()));
+        app.update(Msg::ToggleList);
+        assert!(app.list_collapsed());
+        assert_eq!(app.update(Msg::OpenDir("x".into())), Effect::Top);
+        assert!(!app.list_hidden && !app.list_collapsed());
+        assert_eq!((app.dir.as_str(), app.screen), ("x", Screen::List));
+        app.key(&typed("b"));
+        assert_eq!(app.update(Msg::OpenDir(String::new())), Effect::Top);
+        assert_eq!((app.dir.as_str(), app.query.as_str()), ("", ""));
     }
 
     #[test]
