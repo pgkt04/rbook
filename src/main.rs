@@ -429,9 +429,11 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
-        if host.layout == Layout::Row {
-            session.stylesheet(sf, "side", Some(view::STICKY_STYLE))?;
-        }
+        let side = match host.layout {
+            Layout::Split => view::SPLIT_STYLE,
+            Layout::Row => view::STICKY_STYLE,
+        };
+        session.stylesheet(sf, "side", Some(side))?;
     }
     session.render(sf, host.view(app, session.caps().reduce_motion))?;
     session.focus(sf, Some(view::SEARCH))?;
@@ -549,7 +551,7 @@ mod tests {
         fn new(kinds: &str, app: App) -> Bench {
             let wire = Rc::new(RefCell::new(Wire::default()));
             let hello = format!(
-                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll"],"credits":2,"cols":200}}"#
+                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll","styles"],"credits":2,"cols":200}}"#
             );
             let term = Host {
                 wire: Rc::clone(&wire),
@@ -605,18 +607,18 @@ mod tests {
     #[test]
     fn a_files_click_is_one_frame_with_the_glide_already_set() {
         let mut bench = Bench::new(r#""split""#, reading());
-        assert!(bench.opened.concat().contains(r#""transitionMs":200"#));
+        assert!(bench.opened.concat().contains(r#""role":"rbook.files""#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
-        assert!(!close.contains("transitionMs"));
-        assert!(close.contains(r#"["del","main.split.list"]"#) && close.contains("[1.0]"));
+        assert!(close.contains(r#"["set","main.split",{"role":"rbook.note"}]"#));
+        assert!(!close.contains("main.split.list"));
         assert!(bench.turn(None).is_empty());
         let [open] = &bench.turn(Some(FILES))[..] else {
             panic!("a second click, even mid-slide, must be one frame");
         };
-        assert!(open.contains(r#"["add","main.split.list""#) && open.contains("[0.25,0.75]"));
-        assert!(!open.contains("transitionMs"));
+        assert!(open.contains(r#"["set","main.split",{"role":"rbook.files"}]"#));
+        assert!(!open.contains("main.split.list"));
         assert!(bench.turn(None).is_empty());
     }
 
@@ -626,12 +628,11 @@ mod tests {
         let [still] = &bench.turn(Some(r#"{"ev":"motion","reduce":true}"#))[..] else {
             panic!("Reduce Motion must reach the host at once");
         };
-        assert!(still.contains(r#"["set","main.split",{"transitionMs":0}]"#));
+        assert!(still.contains(r#""role":"rbook.files.still""#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
-        assert!(close.contains(r#"["del","main.split.list"]"#));
-        assert!(!close.contains("transitionMs"));
+        assert!(close.contains(r#""role":"rbook.note.still""#));
     }
 
     #[test]
@@ -655,7 +656,7 @@ mod tests {
         let frames = bench.turn(Some(middle));
         assert_eq!(bench.app.dir, "a b");
         // The hidden list comes back at that folder.
-        assert!(frames[0].contains(r#"["add","main.split.list""#));
+        assert!(frames[0].contains(r#""role":"rbook.files""#));
         assert!(frames[0].contains(r#""label":"ünï/""#) && frames[0].contains("y.md"));
         let root = r#"{"ev":"select","sf":"s1","id":"main.head","item":"/"}"#;
         let frames = bench.turn(Some(root));

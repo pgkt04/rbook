@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tern_sdk::Capabilities;
 use tern_sdk::ui::{self, Node, View};
-use tern_sdk::wire::kind;
+use tern_sdk::wire::{feature, kind};
 
 use crate::app::{App, Find, Msg, Note, Screen};
 use crate::vault::{self, Entry};
@@ -22,6 +22,23 @@ const HITS_MAX_CH: f64 = 60.0;
 const GLIDE_MS: u32 = 200;
 const WIDE_CRUMBS: u32 = 6;
 const NARROW_CRUMBS: u32 = 3;
+
+// A layout transition translates the note *inside* its new clip. Instead
+// animate the actual split pane, so the scrollport follows its contents.
+// Override Tern's inline share only while closed; leave dragging immediate.
+pub const SPLIT_STYLE: &str = r#"
+.sf-split[data-role="rbook.files"]:not(.held) > .sf-split-box > .sf-split-pane:first-child,
+.sf-split[data-role="rbook.note"] > .sf-split-box > .sf-split-pane:first-child {
+  transition: flex-grow 200ms cubic-bezier(0.3, 0.2, 0.5, 1);
+}
+.sf-split[data-role^="rbook.note"] > .sf-split-box > .sf-split-pane:first-child {
+  flex-grow: 0 !important;
+  pointer-events: none;
+}
+.sf-split[data-role^="rbook.note"] > .sf-split-box > .sf-split-handle {
+  display: none;
+}
+"#;
 
 pub const STICKY_STYLE: &str = r#"
 [data-role="rbook.side"] {
@@ -64,6 +81,7 @@ pub enum Layout {
 #[derive(Clone, Copy)]
 pub struct Host {
     pub layout: Layout,
+    styles: bool,
     crumbs: bool,
 }
 
@@ -75,6 +93,7 @@ impl Host {
             } else {
                 Layout::Row
             },
+            styles: caps.has_feature(feature::STYLES),
             crumbs: caps.has_kind(kind::BREADCRUMB),
         }
     }
@@ -102,11 +121,29 @@ fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
     } else {
         LIST_BASIS
     };
-    let list = (!app.list_collapsed()).then(|| list_body(app).prop("motionKey", "list"));
-    let pane = ui::col()
-        .key("pane")
-        .prop("motionKey", "note")
-        .children(note_body(app));
+    let collapsed = app.list_collapsed();
+    let pane = ui::col().key("pane").children(note_body(app));
+    if host.layout == Layout::Split && host.styles {
+        // Keep both panes mounted. A Files click changes only this role and
+        // the button, even when the directory contains thousands of rows.
+        let role = match (collapsed, still) {
+            (false, false) => "rbook.files",
+            (true, false) => "rbook.note",
+            (false, true) => "rbook.files.still",
+            (true, true) => "rbook.note.still",
+        };
+        let split = ui::split()
+            .key("split")
+            .role(role)
+            .h(split_h(app))
+            .grow(1.0)
+            .sizes(vec![basis, 1.0 - basis])
+            .child(list_body(app))
+            .child(pane);
+        return col.child(split).into();
+    }
+    let list = (!collapsed).then(|| list_body(app).prop("motionKey", "list"));
+    let pane = pane.prop("motionKey", "note");
     let panes: Node<Msg> = match host.layout {
         Layout::Split => {
             let split = ui::split().h(split_h(app)).grow(1.0);
@@ -913,25 +950,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_list_leaves_the_note_alone_until_a_search_needs_it() {
+    fn a_hidden_list_stays_mounted_until_a_search_needs_it() {
         let mut a = with_note(app(200));
         a.update(Msg::ToggleList);
         let (main, dock) = regions(&a);
-        assert!(find(&main, "side").is_none() && find(&main, "list").is_none());
         let split = find(&main, "split").expect("split");
-        let [pane] = split.child_nodes() else {
-            panic!("a closed list must leave no draggable divider");
-        };
-        assert_eq!(key(pane), "pane");
-        assert!(find(pane, "doc").is_some());
-        assert_eq!(split.props()["sizes"][0], 1.0);
+        assert_eq!(split.props()["role"], "rbook.note");
+        assert!(find(split, "list").is_some());
+        assert!(find(split, "doc").is_some());
         assert_eq!(
             find(bar(&dock), "files").expect("files").props()["on"],
             false
         );
         a.query = "y".into();
         let (main, _) = regions(&a);
-        assert!(find(&main, "split").and_then(|s| find(s, "list")).is_some());
+        let split = find(&main, "split").expect("split");
+        assert_eq!(split.props()["role"], "rbook.files");
+        assert_eq!(labels(find(split, "list").unwrap()), ["y"]);
         a.query.clear();
         a.cols = 40;
         let (main, dock) = regions(&a);
@@ -972,6 +1007,7 @@ mod tests {
     fn tern() -> Host {
         Host::of(&Capabilities {
             kinds: vec![kind::SPLIT.into(), kind::BREADCRUMB.into()],
+            features: vec![feature::STYLES.into()],
             ..Default::default()
         })
     }
@@ -985,9 +1021,8 @@ mod tests {
         assert_eq!(
             changes(&open, &closed),
             [
-                "del main.split.list",
                 "set dock.bar.files on=false",
-                "set main.split sizes=[1.0]",
+                "set main.split role=\"rbook.note\"",
             ]
         );
         // A second click mid-slide is again one frame; Tern starts from what it shows.
@@ -996,14 +1031,13 @@ mod tests {
         assert_eq!(
             changes(&closed, &reopened),
             [
-                "add main.split.list",
                 "set dock.bar.files on=true",
-                "set main.split sizes=[0.25,0.75]",
+                "set main.split role=\"rbook.files\"",
             ]
         );
         assert_eq!(
             changes(&reopened, &tern().view(&a, true)),
-            ["set main.split transitionMs=0"]
+            ["set main.split role=\"rbook.files.still\""]
         );
     }
 
@@ -1025,45 +1059,34 @@ mod tests {
     }
 
     #[test]
-    fn the_panes_tern_slides_keep_their_motion_keys() {
+    fn a_split_without_styles_still_removes_the_list_and_handle() {
         let mut a = with_note(app(200));
-        for hidden in [false, true] {
-            let (main, _) = regions(&a);
-            let split = find(&main, "split").expect("split");
-            assert_eq!(split.props()["transition"], "layout");
-            assert_eq!(split.props()["transitionMs"], 200);
-            let keys: Vec<&str> = split
-                .child_nodes()
-                .iter()
-                .map(|pane| pane.props()["motionKey"].as_str().unwrap_or(""))
-                .collect();
-            assert_eq!(
-                keys,
-                if hidden {
-                    vec!["note"]
-                } else {
-                    vec!["list", "note"]
-                }
-            );
-            a.update(Msg::ToggleList);
-        }
-        a.query = "qqq".into();
-        let (main, _) = regions(&a);
-        let none = find(&main, "list").expect("list");
-        assert_eq!(none.kind(), "text");
-        assert_eq!(none.props()["motionKey"], "list");
+        a.update(Msg::ToggleList);
+        let host = Host::of(&Capabilities {
+            kinds: vec![kind::SPLIT.into()],
+            ..Default::default()
+        });
+        let view = host.view(&a, false);
+        let split = find(view.regions()[0].unwrap(), "split").unwrap();
+        let [pane] = split.child_nodes() else {
+            panic!("a single pane has no draggable divider");
+        };
+        assert_eq!(split.props()["sizes"][0], 1.0);
+        assert_eq!(pane.props()["motionKey"], "note");
+        assert!(find(pane, "doc").is_some());
     }
 
     #[test]
-    fn the_glide_duration_never_rides_in_a_frame_and_a_narrow_pane_never_slides() {
+    fn a_search_reopens_the_split_and_a_narrow_pane_never_slides() {
         let mut a = with_note(app(200));
         a.update(Msg::ToggleList);
         let hidden = tern().view(&a, false);
         a.find = Find::Text;
         a.query = "note".into();
         let found = changes(&hidden, &tern().view(&a, false));
-        assert!(found.contains(&"add main.split.list".to_owned()));
-        assert!(!found.iter().any(|change| change.contains("transitionMs")));
+        assert!(
+            found.contains(&"set main.split role=\"rbook.files\" sizes=[0.45,0.55]".to_owned())
+        );
         a.cols = 40;
         a.screen = Screen::List;
         let (main, _) = regions(&a);
