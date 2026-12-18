@@ -609,7 +609,6 @@ mod tests {
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
-        // The host holds the duration from before the click.
         assert!(!close.contains("transitionMs"));
         assert!(close.contains(r#"["del","main.split.list"]"#) && close.contains("[1.0]"));
         assert!(bench.turn(None).is_empty());
@@ -627,7 +626,7 @@ mod tests {
         let [still] = &bench.turn(Some(r#"{"ev":"motion","reduce":true}"#))[..] else {
             panic!("Reduce Motion must reach the host at once");
         };
-        assert!(still.contains(r#"["set","main",{"transitionMs":0}]"#));
+        assert!(still.contains(r#"["set","main.split",{"transitionMs":0}]"#));
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
@@ -642,9 +641,8 @@ mod tests {
         let [close] = &bench.turn(Some(FILES))[..] else {
             panic!("closing the list must be one frame");
         };
-        assert!(close.contains(r#"["del","main.split"]"#));
-        // The note keeps its motionKey out of the row, so it slides over.
-        assert!(close.contains(r#""main.pane""#) && close.contains(r#""motionKey":"note""#));
+        assert!(close.contains(r#"["del","main.split.side"]"#));
+        assert!(!close.contains("main.split.pane"));
         assert!(!close.contains("transitionMs"));
     }
 

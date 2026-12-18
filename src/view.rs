@@ -102,50 +102,50 @@ fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
     } else {
         LIST_BASIS
     };
+    let list = (!app.list_collapsed()).then(|| list_body(app).prop("motionKey", "list"));
     let pane = ui::col()
         .key("pane")
         .prop("motionKey", "note")
         .children(note_body(app));
-    // The host glides the panes that carry a motionKey from one frame. The
-    // duration stays put: one set in the frame it should animate came too late.
-    let col = col
-        .prop("transition", "layout")
-        .prop("transitionMs", if still { 0 } else { GLIDE_MS });
-    match host.layout {
+    let panes: Node<Msg> = match host.layout {
         Layout::Split => {
-            let split = ui::split().key("split").h(split_h(app)).grow(1.0);
+            let split = ui::split().h(split_h(app)).grow(1.0);
             // Keep the note in its scrolling pane; no list means no handle.
-            let split = if app.list_collapsed() {
+            let split = if let Some(list) = list {
+                split.sizes(vec![basis, 1.0 - basis]).child(list)
+            } else {
                 split.sizes(vec![1.0])
-            } else {
-                split.sizes(vec![basis, 1.0 - basis]).child(list_body(app))
             };
-            col.child(split.child(pane))
+            split.child(pane).into()
         }
-        Layout::Row if app.list_collapsed() => col.child(pane),
         Layout::Row => {
-            let max_ch = if app.text_search() {
-                HITS_MAX_CH
-            } else {
-                LIST_MAX_CH
-            };
-            let side = ui::col()
-                .key("side")
-                .role(SIDE)
-                .basis(basis)
-                .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
-                .shrink(0.0)
-                .child(list_body(app));
-            col.child(
-                ui::row()
-                    .key("split")
-                    .align("start")
-                    .gap("md")
-                    .child(side)
-                    .child(pane.basis(0.0).grow(1.0)),
-            )
+            let mut row = ui::row().align("start").gap("md");
+            if let Some(list) = list {
+                let max_ch = if app.text_search() {
+                    HITS_MAX_CH
+                } else {
+                    LIST_MAX_CH
+                };
+                let side = ui::col()
+                    .key("side")
+                    .role(SIDE)
+                    .basis(basis)
+                    .max(ui::Bound::w(ui::Extent::Ch(max_ch)))
+                    .shrink(0.0)
+                    .child(list);
+                row = row.child(side);
+            }
+            row.child(pane.basis(0.0).grow(1.0)).into()
         }
-    }
+    };
+    // TSP ignores region props other than role. Keep the rendered container
+    // and the note mounted on both sides of a Files toggle.
+    col.child(
+        panes
+            .key("split")
+            .prop("transition", "layout")
+            .prop("transitionMs", if still { 0 } else { GLIDE_MS }),
+    )
     .into()
 }
 
@@ -286,20 +286,11 @@ fn muted(key: &str, text: impl Into<String>) -> Node<Msg> {
 }
 
 fn listing(role: &str, rows: impl IntoIterator<Item = impl Into<Node<Msg>>>) -> Node<Msg> {
-    ui::list()
-        .key("list")
-        .role(role)
-        .prop("motionKey", "list")
-        .children(rows)
-        .into()
+    ui::list().key("list").role(role).children(rows).into()
 }
 
 fn no_rows(text: impl Into<String>) -> Node<Msg> {
-    ui::text(text.into())
-        .key("list")
-        .tone("muted")
-        .prop("motionKey", "list")
-        .into()
+    muted("list", text)
 }
 
 fn list_body(app: &App) -> Node<Msg> {
@@ -910,7 +901,6 @@ mod tests {
             app.find = Find::Text;
             app.query = query.into();
             let v = Host::of(&caps).view(&app, false);
-            assert_eq!(v.regions()[0].unwrap().props()["transition"], "layout");
             let row = find(v.regions()[0].unwrap(), "split").unwrap();
             assert_eq!(row.kind(), "row");
             let side = &row.child_nodes()[0];
@@ -1013,7 +1003,7 @@ mod tests {
         );
         assert_eq!(
             changes(&reopened, &tern().view(&a, true)),
-            ["set main transitionMs=0"]
+            ["set main.split transitionMs=0"]
         );
     }
 
@@ -1024,10 +1014,12 @@ mod tests {
         for hidden in [false, true] {
             let v = row.view(&a, false);
             let main = v.regions()[0].unwrap();
-            let pane = find(main, "pane").expect("pane");
+            let panes = find(main, "split").expect("row");
+            assert_eq!(panes.props()["transition"], "layout");
+            let pane = find(panes, "pane").expect("pane");
             assert_eq!(pane.props()["motionKey"], "note");
             assert!(find(pane, "doc").is_some());
-            assert_eq!(find(main, "split").is_none(), hidden);
+            assert_eq!(find(panes, "side").is_none(), hidden);
             a.update(Msg::ToggleList);
         }
     }
@@ -1037,9 +1029,9 @@ mod tests {
         let mut a = with_note(app(200));
         for hidden in [false, true] {
             let (main, _) = regions(&a);
-            assert_eq!(main.props()["transition"], "layout");
-            assert_eq!(main.props()["transitionMs"], 200);
             let split = find(&main, "split").expect("split");
+            assert_eq!(split.props()["transition"], "layout");
+            assert_eq!(split.props()["transitionMs"], 200);
             let keys: Vec<&str> = split
                 .child_nodes()
                 .iter()
@@ -1073,8 +1065,11 @@ mod tests {
         assert!(found.contains(&"add main.split.list".to_owned()));
         assert!(!found.iter().any(|change| change.contains("transitionMs")));
         a.cols = 40;
+        a.screen = Screen::List;
         let (main, _) = regions(&a);
-        assert!(main.props().get("transition").is_none());
+        assert!(find(&main, "split").is_none());
+        let list = find(&main, "list").expect("narrow list");
+        assert!(list.props().get("motionKey").is_none());
     }
 
     #[test]
