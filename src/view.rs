@@ -40,11 +40,35 @@ pub const SPLIT_STYLE: &str = r#"
 }
 "#;
 
+// rsttyd replaces the node whose role changes. Put the role on the note
+// so the sticky column and its row can finish their transitions.
 pub const STICKY_STYLE: &str = r#"
+[data-role="rbook.row"], [data-role="rbook.side"] {
+  transition-duration: var(--rbook-glide, 200ms);
+  transition-timing-function: cubic-bezier(0.3, 0.2, 0.5, 1);
+}
+[data-role="rbook.row"] {
+  transition-property: column-gap;
+}
+[data-role="rbook.row"]:has(> [data-role$=".still"]) {
+  --rbook-glide: 0s;
+}
+[data-role="rbook.row"]:has(> [data-role^="rbook.note"]) {
+  column-gap: 0;
+}
 [data-role="rbook.side"] {
   position: sticky;
   top: 12px;
   align-self: flex-start;
+  overflow: clip;
+  transition-property: flex-basis, max-width, content-visibility;
+  transition-behavior: allow-discrete;
+}
+[data-role="rbook.side"]:has(+ [data-role^="rbook.note"]) {
+  flex-basis: 0% !important;
+  max-width: 0 !important;
+  content-visibility: hidden;
+  pointer-events: none;
 }
 [data-role="rbook.side"] :is([data-role="rbook.list"], [data-role="rbook.hits"]) {
   max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
@@ -123,30 +147,26 @@ fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
     };
     let collapsed = app.list_collapsed();
     let pane = ui::col().key("pane").children(note_body(app));
-    if host.layout == Layout::Split && host.styles {
-        // Keep both panes mounted. A Files click changes only this role and
-        // the button, even when the directory contains thousands of rows.
-        let role = match (collapsed, still) {
-            (false, false) => "rbook.files",
-            (true, false) => "rbook.note",
-            (false, true) => "rbook.files.still",
-            (true, true) => "rbook.note.still",
-        };
-        let split = ui::split()
-            .key("split")
-            .role(role)
-            .h(split_h(app))
-            .grow(1.0)
-            .sizes(vec![basis, 1.0 - basis])
-            .child(list_body(app))
-            .child(pane);
-        return col.child(split).into();
-    }
-    let list = (!collapsed).then(|| list_body(app).prop("motionKey", "list"));
-    let pane = pane.prop("motionKey", "note");
+    // With styles, keep both panes mounted. A Files click changes only
+    // the role and button, even with thousands of rows.
+    let role = match (collapsed, still) {
+        (false, false) => "rbook.files",
+        (true, false) => "rbook.note",
+        (false, true) => "rbook.files.still",
+        (true, true) => "rbook.note.still",
+    };
+    let (list, pane) = if host.styles {
+        (Some(list_body(app)), pane)
+    } else {
+        let list = (!collapsed).then(|| list_body(app).prop("motionKey", "list"));
+        (list, pane.prop("motionKey", "note"))
+    };
     let panes: Node<Msg> = match host.layout {
         Layout::Split => {
-            let split = ui::split().h(split_h(app)).grow(1.0);
+            let mut split = ui::split().h(split_h(app)).grow(1.0);
+            if host.styles {
+                split = split.role(role);
+            }
             // Keep the note in its scrolling pane; no list means no handle.
             let split = if let Some(list) = list {
                 split.sizes(vec![basis, 1.0 - basis]).child(list)
@@ -172,18 +192,21 @@ fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
                     .child(list);
                 row = row.child(side);
             }
-            row.child(pane.basis(0.0).grow(1.0)).into()
+            let mut pane = pane.basis(0.0).grow(1.0);
+            if host.styles {
+                row = row.role("rbook.row");
+                pane = pane.role(role);
+            }
+            row.child(pane).into()
         }
     };
-    // TSP ignores region props other than role. Keep the rendered container
-    // and the note mounted on both sides of a Files toggle.
-    col.child(
-        panes
-            .key("split")
+    let mut panes = panes.key("split");
+    if !host.styles {
+        panes = panes
             .prop("transition", "layout")
-            .prop("transitionMs", if still { 0 } else { GLIDE_MS }),
-    )
-    .into()
+            .prop("transitionMs", if still { 0 } else { GLIDE_MS });
+    }
+    col.child(panes).into()
 }
 
 // Tern sizes a split to its content, so a tall note made main scroll both panes.

@@ -636,15 +636,15 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_split_glides_the_row_too() {
+    fn a_styled_row_keeps_the_scrolled_list_across_files_clicks() {
         let mut bench = Bench::new(r#""row""#, reading());
-        assert!(bench.opened.concat().contains(r#""transitionMs":200"#));
-        let [close] = &bench.turn(Some(FILES))[..] else {
-            panic!("closing the list must be one frame");
-        };
-        assert!(close.contains(r#"["del","main.split.side"]"#));
-        assert!(!close.contains("main.split.pane"));
-        assert!(!close.contains("transitionMs"));
+        for role in ["rbook.note", "rbook.files"] {
+            let [frame] = &bench.turn(Some(FILES))[..] else {
+                panic!("a Files click must be one frame");
+            };
+            assert!(frame.contains(&format!(r#"["set","main.split.pane",{{"role":"{role}"}}]"#)));
+            assert!(!frame.contains("main.split.side"));
+        }
     }
 
     #[test]
