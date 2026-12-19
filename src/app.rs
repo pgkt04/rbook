@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use tern_sdk::Key;
 
+use crate::graph::{Graph, Map, Scope};
 use crate::links;
 use crate::search::{self, TextHit, TextIndex};
 use crate::vault::{self, Vault};
@@ -11,6 +12,8 @@ use crate::vault::{self, Vault};
 pub enum Msg {
     OpenDir(String),
     OpenNote(String),
+    Graph(Scope),
+    OpenNode(usize),
     OpenHit(String, usize),
     Up,
     Back,
@@ -58,6 +61,7 @@ impl fmt::Debug for Index {
 pub enum Screen {
     List,
     Note,
+    Graph(Scope),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +99,7 @@ pub struct App {
     pub query: String,
     pub find: Find,
     pub index: Index,
+    graph: Arc<OnceLock<Graph>>,
     pub screen: Screen,
     pub note: Option<Note>,
     pub history: Vec<String>,
@@ -119,6 +124,7 @@ impl App {
             query: String::new(),
             find: Find::Names,
             index: Index::default(),
+            graph: Arc::default(),
             screen: Screen::List,
             note: None,
             history: Vec::new(),
@@ -159,6 +165,23 @@ impl App {
         self.list_hidden && !self.narrow() && self.note.is_some() && self.query.is_empty()
     }
 
+    pub fn current_id(&self) -> Option<usize> {
+        let path = &self.note.as_ref()?.path;
+        self.vault.notes().iter().position(|p| p == path)
+    }
+
+    pub fn graph(&self) -> &Graph {
+        self.graph.get_or_init(|| Graph::build(&self.vault))
+    }
+
+    pub fn map(&self, scope: Scope) -> &Map {
+        let center = match scope {
+            Scope::Local => self.current_id(),
+            Scope::All => None,
+        };
+        self.graph().map(center)
+    }
+
     pub fn results(&self) -> Vec<&str> {
         search::rank(&self.vault, &self.query)
     }
@@ -185,7 +208,7 @@ impl App {
     }
 
     fn settle(&mut self) {
-        if self.list_collapsed() {
+        if self.screen == Screen::List && self.list_collapsed() {
             self.screen = Screen::Note;
         }
     }
@@ -200,6 +223,15 @@ impl App {
                 self.screen = Screen::List;
                 Effect::Top
             }
+            Msg::Graph(scope) => {
+                self.screen = Screen::Graph(if self.note.is_some() {
+                    scope
+                } else {
+                    Scope::All
+                });
+                Effect::Top
+            }
+            Msg::OpenNode(id) => self.apply(Msg::OpenNote(self.vault.notes()[id].clone())),
             Msg::OpenNote(path) => {
                 self.remember_current(&path);
                 self.load(&path, None);
@@ -258,7 +290,7 @@ impl App {
         if key.is("backspace") {
             return self.pop_char();
         }
-        if key.is("enter") {
+        if key.is("enter") && !matches!(self.screen, Screen::Graph(_)) {
             return self.open_first();
         }
         if key.name == "paste" {
@@ -330,6 +362,14 @@ impl App {
 
     fn back(&mut self) -> Effect {
         match self.screen {
+            Screen::Graph(_) => {
+                self.screen = if self.note.is_some() {
+                    Screen::Note
+                } else {
+                    Screen::List
+                };
+                Effect::Top
+            }
             Screen::Note => {
                 match self.history.pop() {
                     Some(path) => self.load(&path, None),
@@ -349,7 +389,7 @@ impl App {
     }
 
     fn escape(&mut self) -> Effect {
-        if self.query.is_empty() {
+        if self.query.is_empty() || matches!(self.screen, Screen::Graph(_)) {
             return self.back();
         }
         self.query.clear();

@@ -1,3 +1,5 @@
+pub mod graph;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tern_sdk::Capabilities;
@@ -5,6 +7,7 @@ use tern_sdk::ui::{self, Node, View};
 use tern_sdk::wire::{feature, kind};
 
 use crate::app::{App, Find, Msg, Note, Screen};
+use crate::graph::Scope;
 use crate::vault::{self, Entry};
 
 pub const SEARCH: &str = "dock.find-row.search";
@@ -73,6 +76,14 @@ pub const STICKY_STYLE: &str = r#"
 [data-role="rbook.side"] :is([data-role="rbook.list"], [data-role="rbook.hits"]) {
   max-height: calc(100vh - var(--sf-dock-h, 6em) - 6em);
 }
+.sf-measure:has(> .net) {
+  height: 100%;
+  gap: 10px;
+}
+.sf-measure > .net {
+  flex: 1 1 0;
+  height: auto;
+}
 "#;
 
 // Tern's sheets are drawn on a 16px line. Around the split sit main's padding,
@@ -107,6 +118,7 @@ pub struct Host {
     pub layout: Layout,
     styles: bool,
     crumbs: bool,
+    graph: bool,
 }
 
 impl Host {
@@ -119,12 +131,15 @@ impl Host {
             },
             styles: caps.has_feature(feature::STYLES),
             crumbs: caps.has_kind(kind::BREADCRUMB),
+            graph: caps.has_kind(kind::EL) && caps.has_feature(feature::STYLES),
         }
     }
 
     // `still` is Reduce Motion: the panes then jump instead of gliding.
     pub fn view(self, app: &App, still: bool) -> View<Msg> {
-        View::new().main(main(app, self, still)).dock(dock(app))
+        View::new()
+            .main(main(app, self, still))
+            .dock(dock(app, self))
     }
 }
 
@@ -133,10 +148,14 @@ fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
     }
+    if let Screen::Graph(scope) = app.screen {
+        return col.children(graph::body(app, scope)).into();
+    }
     if app.narrow() {
-        return match app.screen {
-            Screen::List => col.child(list_body(app)),
-            Screen::Note => col.children(note_body(app)),
+        return if app.screen == Screen::List {
+            col.child(list_body(app))
+        } else {
+            col.children(note_body(app))
         }
         .into();
     }
@@ -465,21 +484,22 @@ fn document(note: &Note) -> Node<Msg> {
     ui::md(note.source.clone()).key("doc").marks(marks).into()
 }
 
-fn dock(app: &App) -> Node<Msg> {
+fn dock(app: &App, host: Host) -> Node<Msg> {
     let mut items: Vec<Node<Msg>> = Vec::new();
-    if app.screen == Screen::Note || !app.dir.is_empty() || !app.query.is_empty() {
+    let graph = matches!(app.screen, Screen::Graph(_));
+    if app.screen != Screen::List || !app.dir.is_empty() || !app.query.is_empty() {
         items.push(button("back", "Back", Msg::Back));
     }
     if app.narrow() && app.screen == Screen::Note {
         items.push(button("files", "Files", Msg::Files));
-    } else if !app.narrow() && app.note.is_some() {
+    } else if !graph && !app.narrow() && app.note.is_some() {
         let toggle = ui::button("Files")
             .key("files")
             .on(!app.list_hidden)
             .on_click(Msg::ToggleList);
         items.push(toggle.into());
     }
-    let links_shown = app.screen == Screen::Note || !app.narrow();
+    let links_shown = !graph && (app.screen == Screen::Note || !app.narrow());
     if let Some(note) = app
         .note
         .as_ref()
@@ -491,6 +511,9 @@ fn dock(app: &App) -> Node<Msg> {
             .on(app.links_open)
             .on_click(Msg::ToggleLinks);
         items.push(toggle.into());
+    }
+    if host.graph && !graph && !app.vault.notes().is_empty() {
+        items.push(button("graph", "Graph", Msg::Graph(Scope::Local)));
     }
     if !app.query.is_empty() {
         items.push(quiet("clear", "×", Msg::ClearSearch));
@@ -519,7 +542,7 @@ fn dock(app: &App) -> Node<Msg> {
         .child(find)
         .child(search(app));
     ui::col()
-        .child(ui::row().key("bar").gap("sm").children(items))
+        .child(ui::row().key("bar").gap("sm").wrap(true).children(items))
         .child(search)
         .into()
 }
@@ -734,7 +757,7 @@ mod tests {
         let strip = bar(&dock);
         assert_eq!(strip.kind(), "row");
         let buttons: Vec<&str> = strip.child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["gap", "quit"]);
+        assert_eq!(buttons, ["graph", "gap", "quit"]);
         let list = find(&main, "list").expect("list");
         assert_eq!(list.kind(), "list");
         assert_eq!(labels(list), ["a/", "c/", "b.md"]);
@@ -775,7 +798,7 @@ mod tests {
         let results = find(&main, "list").expect("list");
         assert_eq!(key(row(results, "y")), folder);
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "clear", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "graph", "clear", "gap", "quit"]);
     }
 
     #[test]
@@ -811,7 +834,7 @@ mod tests {
         assert_eq!(doc.kind(), "md");
         assert_eq!(doc.props()["marks"].as_array().map(Vec::len), Some(2));
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "files", "links", "graph", "gap", "quit"]);
         assert!(find(&main, "list").is_none() && find(&main, "split").is_none());
     }
 
@@ -839,7 +862,7 @@ mod tests {
         assert!(find(note, "doc").is_some());
         assert_eq!(crumbs(&main.child_nodes()[0]), [("/", "brain")]);
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "files", "links", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "files", "links", "graph", "gap", "quit"]);
         let files = find(bar(&dock), "files").expect("files");
         assert_eq!(files.props()["on"], true);
     }
@@ -1029,7 +1052,7 @@ mod tests {
 
     fn tern() -> Host {
         Host::of(&Capabilities {
-            kinds: vec![kind::SPLIT.into(), kind::BREADCRUMB.into()],
+            kinds: vec![kind::SPLIT.into(), kind::BREADCRUMB.into(), kind::EL.into()],
             features: vec![feature::STYLES.into()],
             ..Default::default()
         })

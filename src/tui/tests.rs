@@ -127,7 +127,10 @@ fn root_list_shows_folders_then_notes_beside_an_empty_pane() {
         ["archive/", "projects/", "inbox.md", "long.md", ""]
     );
     assert_eq!(note[0], "Pick a note");
-    assert_eq!(screen[7], "j/k move  enter open  / names  ? text  q quit");
+    assert_eq!(
+        screen[7],
+        "j/k move  enter open  v graph  / names  ? text  q quit"
+    );
 }
 
 #[test]
@@ -202,7 +205,7 @@ fn an_open_note_is_rendered_beside_the_list() {
     );
     assert_eq!(
         shown[13],
-        "j/k scroll  h back  l links 2  / names  ? text  tab files  b sidebar  q quit"
+        "j/k scroll  h back  v graph  l links 2  / names  ? text  tab files  b sidebar  q quit"
     );
 }
 
@@ -223,7 +226,7 @@ fn the_sidebar_key_gives_the_note_the_whole_width_centered() {
     assert_eq!(shown[2], format!("{:20}Inbox", ""));
     assert_eq!(
         shown[13],
-        "j/k scroll  h back  l links 2  / names  ? text  b sidebar  q quit"
+        "j/k scroll  h back  v graph  l links 2  / names  ? text  b sidebar  q quit"
     );
     let _ = press(&mut tui, KeyCode::Tab);
     assert_eq!(tui.app.screen, Screen::Note);
@@ -277,7 +280,7 @@ fn links_list_follows_a_link_and_back_returns() {
     );
     assert_eq!(
         shown[9],
-        "j/k move  enter follow  h close  tab files  b sidebar  q quit"
+        "j/k move  enter follow  h close  v graph  tab files  b sidebar  q quit"
     );
     keys(&mut tui, "j");
     let _ = press(&mut tui, KeyCode::Enter);
@@ -561,17 +564,46 @@ fn hints_that_do_not_fit_are_left_out_whole() {
     open_inbox(&mut tui);
     assert_eq!(
         screen(&mut tui, 66, 6)[5],
-        "j/k scroll  h back  l links 2  / names  ? text  tab files  q quit"
+        "j/k scroll  h back  v graph  l links 2  / names  ? text  tab files"
     );
     assert_eq!(
         screen(&mut tui, 60, 6)[5],
-        "j/k scroll  h back  l links 2  / names  ? text  tab files"
+        "j/k scroll  h back  v graph  l links 2  / names  ? text"
     );
     assert_eq!(
         screen(&mut tui, 40, 6)[5],
-        "j/k scroll  h back  l links 2  / names"
+        "j/k scroll  h back  v graph  l links 2"
     );
     assert_eq!(screen(&mut tui, 9, 6)[5], "");
+}
+
+#[test]
+fn graph_opens_at_the_note_and_handles_mouse_and_keyboard() {
+    let fixture = Fixture::new("graph");
+    let mut tui = fixture.tui();
+    keys(&mut tui, "v");
+    assert_eq!(tui.app.screen, Screen::Graph(Scope::All));
+    let _ = press(&mut tui, KeyCode::Esc);
+    open_inbox(&mut tui);
+    keys(&mut tui, "bv");
+    let local = screen(&mut tui, 90, 12);
+    assert!(local[1].contains("Local   inbox.md"));
+    let (x, y) = local
+        .iter()
+        .enumerate()
+        .find_map(|(y, line)| line.chars().position(|ch| ch == '•').map(|x| (x, y)))
+        .unwrap();
+    mouse(
+        &mut tui,
+        MouseEventKind::Down(MouseButton::Left),
+        x as u16,
+        y as u16,
+    );
+    assert_eq!(tui.app.note.as_ref().unwrap().path, "projects/Plan.md");
+    let _ = press(&mut tui, KeyCode::Esc);
+    keys(&mut tui, "vj");
+    let _ = press(&mut tui, KeyCode::Enter);
+    assert_eq!(tui.app.note.as_ref().unwrap().path, "projects/Plan.md");
 }
 
 #[test]
@@ -609,7 +641,7 @@ fn a_note_that_cannot_be_read_shows_the_error() {
     assert_eq!(tui.command(&key(KeyCode::Char('l'))), Command::Nothing);
     assert_eq!(
         shown[5],
-        "j/k scroll  h back  / names  ? text  tab files  q quit"
+        "j/k scroll  h back  v graph  / names  ? text  tab files"
     );
 }
 

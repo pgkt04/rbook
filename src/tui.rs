@@ -1,4 +1,5 @@
 mod draw;
+mod graph;
 mod markdown;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ use tern_sdk::Key;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Effect, Find, Msg, NoteLink, Screen};
+use crate::graph::Scope;
 use crate::search::TextHit;
 use crate::vault::Entry;
 use crate::view;
@@ -132,6 +134,7 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Rows,
+    Graph(Scope),
     Links,
     Doc,
 }
@@ -216,6 +219,7 @@ struct Tui {
     rows: Vec<Row>,
     row: Cursor,
     link: Cursor,
+    node: Cursor,
     scroll: usize,
     reveal: Option<usize>,
     doc: Option<Doc>,
@@ -230,6 +234,7 @@ impl Tui {
             typing: false,
             row: Cursor::default(),
             link: Cursor::default(),
+            node: Cursor::default(),
             scroll: 0,
             reveal: None,
             doc: None,
@@ -256,6 +261,7 @@ impl Tui {
         match self.app.screen {
             _ if self.typing => Target::Rows,
             Screen::List => Target::Rows,
+            Screen::Graph(scope) => Target::Graph(scope),
             Screen::Note if self.app.links_open => Target::Links,
             Screen::Note => Target::Doc,
         }
@@ -307,22 +313,37 @@ impl Tui {
             KeyCode::Char(' ') => Command::Step(target, self.page(target)),
             KeyCode::Char('g') => Command::Step(target, isize::MIN),
             KeyCode::Char('G') => Command::Step(target, isize::MAX),
+            KeyCode::Char('v') if !self.app.vault.notes().is_empty() => {
+                Command::Send(if matches!(target, Target::Graph(_)) {
+                    Msg::Back
+                } else {
+                    Msg::Graph(Scope::Local)
+                })
+            }
+            KeyCode::Left if matches!(target, Target::Graph(_)) => Command::Step(target, -1),
+            KeyCode::Right if matches!(target, Target::Graph(_)) => Command::Step(target, 1),
             KeyCode::Right => self.open(target),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
                 match target {
                     Target::Links => Command::Send(Msg::ToggleLinks),
-                    Target::Rows | Target::Doc => Command::Send(Msg::Back),
+                    Target::Rows | Target::Doc | Target::Graph(_) => Command::Send(Msg::Back),
                 }
             }
+            KeyCode::Tab => match target {
+                Target::Graph(Scope::Local) => Command::Send(Msg::Graph(Scope::All)),
+                Target::Graph(Scope::All) if self.app.note.is_some() => {
+                    Command::Send(Msg::Graph(Scope::Local))
+                }
+                Target::Graph(_) => Command::Nothing,
+                Target::Rows => Command::Send(Msg::Note),
+                Target::Links | Target::Doc => Command::Send(Msg::Files),
+            },
+            KeyCode::Char('q') => Command::Send(Msg::Quit),
+            _ if matches!(target, Target::Graph(_)) => Command::Nothing,
             KeyCode::Char('/') => Command::Send(Msg::Find(Find::Names)),
             KeyCode::Char('?') => Command::Send(Msg::Find(Find::Text)),
             KeyCode::Char('l') if self.linked().is_some() => Command::Links,
-            KeyCode::Tab => match self.app.screen {
-                Screen::List => Command::Send(Msg::Note),
-                Screen::Note => Command::Send(Msg::Files),
-            },
             KeyCode::Char('b') if self.sidebar() => Command::Send(Msg::ToggleList),
-            KeyCode::Char('q') => Command::Send(Msg::Quit),
             _ => Command::Nothing,
         }
     }
@@ -369,6 +390,8 @@ impl Tui {
             (Target::Rows, self.panes.list)
         } else if !self.panes.note.contains(at) {
             return Command::Nothing;
+        } else if let Screen::Graph(scope) = self.app.screen {
+            (Target::Graph(scope), self.panes.note)
         } else if self.app.links_open {
             (Target::Links, self.panes.note)
         } else {
@@ -377,12 +400,15 @@ impl Tui {
         match (mouse.kind, target) {
             (MouseEventKind::ScrollUp, _) => Command::Step(target, -WHEEL),
             (MouseEventKind::ScrollDown, _) => Command::Step(target, WHEEL),
+            (MouseEventKind::Down(MouseButton::Left), Target::Graph(scope)) => {
+                self.node_at(scope, at)
+            }
             (MouseEventKind::Down(MouseButton::Left), Target::Doc) => Command::Send(Msg::Note),
             (MouseEventKind::Down(MouseButton::Left), _) => {
                 let (cursor, len) = self.list(target);
                 let height = match target {
                     Target::Rows => self.row_height(),
-                    Target::Links | Target::Doc => 1,
+                    _ => 1,
                 };
                 let index = cursor.top + usize::from((at.y - area.y) / height);
                 if index < len {
@@ -412,6 +438,12 @@ impl Tui {
     fn open(&self, target: Target) -> Command {
         let msg = match target {
             Target::Rows => self.rows.get(self.row.at).map(Row::msg),
+            Target::Graph(scope) => self
+                .app
+                .map(scope)
+                .nodes
+                .get(self.node.at)
+                .map(|n| Msg::OpenNode(n.id)),
             Target::Links => self
                 .linked()
                 .and_then(|links| links.get(self.link.at))
@@ -430,6 +462,7 @@ impl Tui {
     fn list(&self, target: Target) -> (Cursor, usize) {
         match target {
             Target::Rows => (self.row, self.rows.len()),
+            Target::Graph(scope) => (self.node, self.app.map(scope).nodes.len()),
             Target::Links => (self.link, self.linked().map_or(0, <[_]>::len)),
             Target::Doc => (Cursor::default(), 0),
         }
@@ -438,7 +471,7 @@ impl Tui {
     fn page(&self, target: Target) -> isize {
         let rows = match target {
             Target::Rows => self.panes.list.height / self.row_height(),
-            Target::Links | Target::Doc => self.panes.note.height,
+            Target::Links | Target::Doc | Target::Graph(_) => self.panes.note.height,
         };
         usize::from(rows).saturating_sub(1).max(1).cast_signed()
     }
@@ -448,6 +481,12 @@ impl Tui {
             Command::Send(msg) => {
                 if self.typing && !matches!(msg, Msg::FocusSearch | Msg::Find(_)) {
                     self.stop_typing()?;
+                }
+                if let Msg::Graph(scope) = msg {
+                    self.node.at = match scope {
+                        Scope::All => self.app.current_id().unwrap_or(0),
+                        Scope::Local => 0,
+                    };
                 }
                 let hit = matches!(msg, Msg::OpenHit(..));
                 let flow = self.update(|app| app.update(msg));
@@ -462,6 +501,7 @@ impl Tui {
                 match target {
                     Target::Rows => self.row.step(by, len),
                     Target::Links => self.link.step(by, len),
+                    Target::Graph(_) => self.node.step(by, len),
                     Target::Doc => self.scroll = self.scroll.saturating_add_signed(by),
                 }
                 ControlFlow::Continue(())
@@ -470,6 +510,7 @@ impl Tui {
                 match target {
                     Target::Rows => self.row.at = index,
                     Target::Links => self.link.at = index,
+                    Target::Graph(_) => self.node.at = index,
                     Target::Doc => {}
                 }
                 self.apply(self.open(target))

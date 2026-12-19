@@ -1,0 +1,90 @@
+.net {
+  position: relative;
+  height: calc(100vh - 246px);
+  min-height: 120px;
+  margin: 18px 42px 36px;
+  --ink: var(--sf-accent, #4aa9cd);
+  --line: #8292a884;
+}
+.edge {
+  position: absolute;
+  min-width: 1px;
+  min-height: 1px;
+  pointer-events: none;
+  background: linear-gradient(to top right, transparent calc(50% - 1px), var(--line) 50%, transparent calc(50% + 1px));
+}
+.edge.up {
+  background: linear-gradient(to bottom right, transparent calc(50% - 1px), var(--line) 50%, transparent calc(50% + 1px));
+}
+.edge.lit {
+  --line: var(--ink);
+}
+.dot {
+  position: absolute;
+  width: var(--diameter);
+  height: var(--diameter);
+  transform: translate(-50%, -50%);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #8999af;
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  overflow: visible;
+}
+.dense { --line: #8292a836; }
+.dense .dot {
+  width: calc(var(--diameter) * .45);
+  height: calc(var(--diameter) * .45);
+}
+.dense .named { z-index: 1; }
+.dense .named::after {
+  background: #283448d9;
+  color: #f3f6fa;
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.dot.near { background: var(--ink); z-index: 1; }
+.dot.focus {
+  background: #ed9852;
+  z-index: 2;
+  box-shadow: 0 0 0 5px #ed985237;
+  font-weight: bold;
+}
+.dot::before {
+  content: "";
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+}
+.dense .dot::before { display: none; }
+@media (max-width: 700px) {
+  .net:not(.dense) .dot::before { inset: -5px; }
+}
+.dot:hover, .dot:focus-visible {
+  z-index: 3;
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+.dot.named::after, .dot:hover::after, .dot:focus-visible::after {
+  content: attr(title);
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 18px;
+  pointer-events: none;
+}
+.dot:hover::after, .dot:focus-visible::after {
+  color: #f3f6fa;
+  background: #283448;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.dot.west::after { transform: translateX(-25%); }
+.dot.east::after { transform: translateX(-75%); }

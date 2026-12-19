@@ -1,4 +1,5 @@
 mod app;
+mod graph;
 mod links;
 mod plain;
 mod search;
@@ -348,7 +349,7 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
-        if !session.is_open(sf) || surface_lost(apply(session, sf, &app, host, effect))? {
+        if !session.is_open(sf.id) || surface_lost(apply(session, &mut sf, &app, host, effect))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
             }
@@ -411,11 +412,31 @@ fn wake_on_winch(waker: Option<Waker>) {
     });
 }
 
+struct Page {
+    id: Surface,
+    graph_styled: bool,
+}
+
+impl Page {
+    fn render(
+        &mut self,
+        session: &mut Session<Msg>,
+        app: &App,
+        host: Host,
+    ) -> Result<(), tern_sdk::Error> {
+        if !self.graph_styled && matches!(app.screen, app::Screen::Graph(_)) {
+            session.stylesheet(self.id, "graph", Some(&view::graph::stylesheet()))?;
+            self.graph_styled = true;
+        }
+        session.render(self.id, host.view(app, session.caps().reduce_motion))
+    }
+}
+
 fn open_surface(
     session: &mut Session<Msg>,
     app: &App,
     host: Host,
-) -> Result<Surface, tern_sdk::Error> {
+) -> Result<Page, tern_sdk::Error> {
     let options = match host.layout {
         Layout::Split => SurfaceOptions::screen(),
         Layout::Row => SurfaceOptions::inline(),
@@ -435,25 +456,30 @@ fn open_surface(
         };
         session.stylesheet(sf, "side", Some(side))?;
     }
-    session.render(sf, host.view(app, session.caps().reduce_motion))?;
+    let mut page = Page {
+        id: sf,
+        graph_styled: false,
+    };
+    page.render(session, app, host)?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;
-    Ok(sf)
+    Ok(page)
 }
 
 fn apply(
     session: &mut Session<Msg>,
-    sf: Surface,
+    page: &mut Page,
     app: &App,
     host: Host,
     effect: Effect,
 ) -> Result<(), tern_sdk::Error> {
+    let sf = page.id;
     if matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
-        let still = session.caps().reduce_motion;
-        session.render(sf, host.view(app, still))?;
+        page.render(session, app, host)?;
     }
     if matches!(effect, Effect::Top | Effect::Search) {
         if host.layout == Layout::Split
+            && !matches!(app.screen, app::Screen::Graph(_))
             && !app.narrow()
             && session.caps().has_feature(feature::SCROLL)
         {
@@ -541,7 +567,7 @@ mod tests {
     struct Bench {
         session: Session<Msg>,
         wire: Rc<RefCell<Wire>>,
-        sf: Surface,
+        sf: Page,
         host: view::Host,
         app: App,
         opened: Vec<String>,
@@ -587,7 +613,14 @@ mod tests {
                 Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
                 _ => Effect::Nothing,
             };
-            apply(&mut self.session, self.sf, &self.app, self.host, effect).expect("frame");
+            apply(
+                &mut self.session,
+                &mut self.sf,
+                &self.app,
+                self.host,
+                effect,
+            )
+            .expect("frame");
             // Drain the acks, as the next wait of the loop does.
             assert!(matches!(self.session.next(Some(Duration::ZERO)), Ok(None)));
             std::mem::take(&mut self.wire.borrow_mut().frames)
@@ -600,6 +633,28 @@ mod tests {
         app.cols = 200;
         app.update(Msg::OpenNote("a b/ünï/x.md".into()));
         app
+    }
+
+    #[test]
+    fn graph_click_opens_the_selected_note_and_back_returns() {
+        let root = std::env::temp_dir().join(format!("rbook-nodes-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("home.md"), "[[trip]]").unwrap();
+        fs::write(root.join("trip.md"), "# Journey").unwrap();
+        let app = start(Vault::open(&root).unwrap(), None, Some("home.md".into()));
+        let mut bench = Bench::new(r#""el","split""#, app);
+        bench.turn(Some(
+            r#"{"ev":"action","sf":"s1","id":"dock.bar.graph","act":"click"}"#,
+        ));
+        bench.turn(Some(
+            r#"{"ev":"action","sf":"s1","id":"main.local.n1","act":"click"}"#,
+        ));
+        assert_eq!(bench.app.note.as_ref().unwrap().title, "Journey");
+        bench.turn(Some(
+            r#"{"ev":"action","sf":"s1","id":"dock.bar.back","act":"click"}"#,
+        ));
+        assert_eq!(bench.app.note.as_ref().unwrap().path, "home.md");
+        fs::remove_dir_all(root).unwrap();
     }
 
     const FILES: &str = r#"{"ev":"action","sf":"s1","id":"dock.bar.files","act":"click"}"#;

@@ -52,6 +52,12 @@ impl Tui {
     }
 
     fn body(&mut self, buf: &mut Buffer, area: Rect) {
+        if let Screen::Graph(scope) = self.app.screen {
+            let (title, plot) = cut_top(area, 1);
+            self.panes.note = plot;
+            self.graph(buf, title, scope);
+            return;
+        }
         if self.app.narrow() {
             if self.list_shown() {
                 self.list_pane(buf, area);
@@ -237,6 +243,21 @@ impl Tui {
             Find::Text => "search names",
         };
         let hints: &[(&str, &str, bool)] = match self.target() {
+            Target::Graph(scope) => &[
+                ("j/k", "move", true),
+                ("enter", "open", true),
+                (
+                    "tab",
+                    if scope == crate::graph::Scope::Local {
+                        "all"
+                    } else {
+                        "local"
+                    },
+                    has_note,
+                ),
+                ("esc", "back", true),
+                ("q", "quit", true),
+            ],
             Target::Rows if self.typing => &[
                 ("enter", "open", true),
                 ("↑/↓", "choose", true),
@@ -247,6 +268,7 @@ impl Tui {
                 ("j/k", "move", true),
                 ("enter", "open", true),
                 ("h", "up", can_go_up),
+                ("v", "graph", !self.app.vault.notes().is_empty()),
                 ("/", "names", true),
                 ("?", "text", true),
                 ("tab", "note", has_note),
@@ -257,6 +279,7 @@ impl Tui {
             Target::Doc => &[
                 ("j/k", "scroll", true),
                 ("h", "back", true),
+                ("v", "graph", true),
                 ("l", &links, !links.is_empty()),
                 ("/", "names", true),
                 ("?", "text", true),
@@ -268,6 +291,7 @@ impl Tui {
                 ("j/k", "move", true),
                 ("enter", "follow", true),
                 ("h", "close", true),
+                ("v", "graph", true),
                 ("tab", "files", split),
                 ("b", "sidebar", sidebar),
                 ("q", "quit", true),
