@@ -159,6 +159,9 @@ pub enum Layout {
     Row,
 }
 
+const OVERLAY: &str = "rmux-overlay";
+pub const OVERLAY_ROLE: &str = "rmux.overlay";
+
 // A page lower than this is a phone on its side.
 const LOW_PX: f64 = 480.;
 
@@ -172,8 +175,8 @@ pub struct Host {
     pub reports: bool,
     // Can leave its grid alive under a page, and so report the mouse there.
     pub charts: bool,
-    // Reports the mouse on its alternate screen only, so the terminal's graph shows there.
-    pub grids: bool,
+    // Is rmux, which does that for a page in its own role and keeps its status line below.
+    pub overlay: bool,
 }
 
 impl Host {
@@ -190,8 +193,8 @@ impl Host {
             reports: caps.has_kind(kind::SCROLL),
             charts: caps.has_feature(feature::STYLES)
                 && caps.has_feature(feature::BLOBS)
-                && caps.has_feature(feature::FLOW),
-            grids: false,
+                && (caps.has_feature(feature::FLOW) || caps.has_feature(OVERLAY)),
+            overlay: caps.has_feature(OVERLAY),
         }
     }
 
@@ -206,15 +209,18 @@ impl Host {
         self.charts && self.moused(app)
     }
 
-    pub fn gridded(self, app: &App) -> bool {
-        self.grids && !self.charts && self.moused(app)
-    }
-
-    pub fn chart(self, app: &App, plot: &graph::Plot, links: &[String], level: i32) -> View<Msg> {
+    pub fn chart(
+        self,
+        app: &App,
+        plot: &graph::Plot,
+        links: &[String],
+        level: i32,
+        apart: Option<usize>,
+    ) -> View<Msg> {
         let bars = [top(app, self).into(), dock(app, self)];
         View::new()
             .main(ui::col().child(html::div().key("stand").class("stand")))
-            .layer(chart::page(app, self, plot, links, level, bars))
+            .layer(chart::page(app, self, plot, links, level, apart, bars))
     }
 
     // A note's links are elements that take a click; without them it cannot be read here.

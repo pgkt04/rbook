@@ -8,7 +8,6 @@ use std::time::Duration;
 use tern_sdk::Waker;
 use tern_sdk::term::Terminal;
 
-const CELLS: &[u8] = b"\x1b[?1003h\x1b[?1006h";
 const PIXELS: &[u8] = b"\x1b[?1003h\x1b[?1006h\x1b[?1016h";
 const OFF: &[u8] = b"\x1b[?1016l\x1b[?1006l\x1b[?1003l";
 const START: &[u8] = b"\x1b[<";
@@ -29,11 +28,10 @@ pub enum Act {
 pub enum Tracking {
     #[default]
     Off,
-    Cells,
     Pixels,
 }
 
-// Where the pointer is: a cell counted from 1, or a pixel of the terminal's window size.
+// Where the pointer is, in pixels of the terminal's window size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     pub act: Act,
@@ -60,7 +58,6 @@ impl Mouse {
         let off = if was == Tracking::Off { b"" } else { OFF };
         let on = match to {
             Tracking::Off => b"",
-            Tracking::Cells => CELLS,
             Tracking::Pixels => PIXELS,
         };
         [off, on].concat()

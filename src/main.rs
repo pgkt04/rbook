@@ -14,18 +14,12 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::ops::ControlFlow;
+use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::Show;
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use tern_sdk::term::{self, Tty};
 use tern_sdk::wire::{RevealAt, ScrollBy, blob_id, feature, kind};
 use tern_sdk::{
@@ -348,19 +342,19 @@ fn run(session: &mut Session<Msg>, mut app: App, mouse: &Mouse) -> Result<Stop, 
     resize(&mut app, session.caps());
     let mut host = Host::of(session.caps());
     host.charts &= direct();
-    host.grids = direct() && env::var_os("RMUX").is_some_and(|value| !value.is_empty());
     let mut sf = open_surface(session, &app, host, mouse)?;
     let mut reopens = 0;
     let mut last_error: Option<String> = None;
     loop {
-        let input = session.next(None)?;
+        let input = session.next(sf.late())?;
         let effect = match input {
             None => {
-                let rows = app.rows;
+                session.pump(sf.rest())?;
+                let before = (app.rows, app.window);
                 resize(&mut app, session.caps());
-                let window = window(&app);
-                match sf.pointed(&mut app, host, window) {
-                    Effect::Nothing if app.rows != rows || app.text_search() => Effect::Redraw,
+                let resized = before != (app.rows, app.window);
+                match sf.pointed(&mut app, host) {
+                    Effect::Nothing if resized || app.text_search() => Effect::Redraw,
                     effect => effect,
                 }
             }
@@ -391,13 +385,6 @@ fn run(session: &mut Session<Msg>, mut app: App, mouse: &Mouse) -> Result<Stop, 
             Some(Input::Event(event)) => sf.scrolled(&mut app, &event),
             Some(Input::Clipboard(_)) => Effect::Nothing,
         };
-        let effect = if effect != Effect::Quit && host.gridded(&app) {
-            let (back, left) = grid(session, app, mouse)?;
-            app = back;
-            left
-        } else {
-            effect
-        };
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
@@ -412,56 +399,6 @@ fn run(session: &mut Session<Msg>, mut app: App, mouse: &Mouse) -> Result<Stop, 
             sf = open_surface(session, &app, host, mouse)?;
         }
     }
-}
-
-// The alternate screen, for as long as it lives.
-struct Alternate<'a>(&'a Mouse);
-
-impl Alternate<'_> {
-    fn enter(mouse: &Mouse) -> io::Result<Alternate<'_>> {
-        let screen = Alternate(mouse);
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        io::stdout().write_all(&mouse.turn(Tracking::Cells))?;
-        Ok(screen)
-    }
-}
-
-impl Drop for Alternate<'_> {
-    fn drop(&mut self) {
-        let _ = io::stdout().write_all(&self.0.turn(Tracking::Off));
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
-    }
-}
-
-// Shows the graph as the terminal interface does until it is left, and says how.
-fn grid(
-    session: &mut Session<Msg>,
-    app: App,
-    mouse: &Mouse,
-) -> Result<(App, Effect), tern_sdk::Error> {
-    let mut graph = tui::Graph::new(app);
-    let _screen = Alternate::enter(mouse)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    while matches!(graph.app().screen, app::Screen::Graph(_)) {
-        terminal.draw(|frame| graph.draw(frame))?;
-        let mut flow = match session.next(None)? {
-            Some(Input::Key(key)) => graph.key(&key),
-            Some(_) => ControlFlow::Continue(()),
-            None => {
-                resize(graph.app(), session.caps());
-                ControlFlow::Continue(())
-            }
-        };
-        for report in mouse.take() {
-            if flow.is_continue() && matches!(graph.app().screen, app::Screen::Graph(_)) {
-                flow = graph.pointer(report);
-            }
-        }
-        if flow.is_break() {
-            return Ok((graph.into_app(), Effect::Quit));
-        }
-    }
-    Ok((graph.into_app(), Effect::Top))
 }
 
 fn surface_lost(shown: Result<(), tern_sdk::Error>) -> Result<bool, tern_sdk::Error> {
@@ -506,6 +443,11 @@ fn resize(app: &mut App, caps: &Capabilities) {
     // Under a screen surface the pty keeps the pane grid's size.
     let rows = ratatui::crossterm::terminal::size().map_or(0, |(_, rows)| rows);
     app.set_rows(u32::from(rows), cell.map(|(_, h)| h));
+    // rmux corrects the pixels of a pane once the graph is up, with no change in its cells.
+    app.window = ratatui::crossterm::terminal::window_size()
+        .ok()
+        .filter(|size| size.width > 0 && size.height > 0)
+        .map(|size| (size.width.into(), size.height.into()));
 }
 
 // Tern's resize event reports only width changes; the pty reports height too.
@@ -548,7 +490,16 @@ struct Chart {
     drawn: Option<usize>,
     looked: Option<Camera>,
     marked: Option<usize>,
+    apart: Option<usize>,
+    moved: Option<Instant>,
+    // The drawing on show is not the one for this zoom.
+    late: bool,
 }
+
+// A mouse reports far more moves than a screen shows.
+const STEP: Duration = Duration::from_millis(8);
+// A drawing for another zoom is the slow part of zooming, so it waits for the wheel to rest.
+const REST: Duration = Duration::from_millis(120);
 
 // A press on the map: a click until it moves.
 struct Grab {
@@ -567,18 +518,11 @@ fn gain(host: Host, since: Option<Duration>) -> f32 {
     }
 }
 
-// The window's size in the pixels mouse reports count in.
 fn window(app: &App) -> (f64, f64) {
-    ratatui::crossterm::terminal::window_size()
-        .ok()
-        .filter(|size| size.width > 0 && size.height > 0)
-        .map_or(
-            (
-                f64::from(app.cols) * app.cell_w,
-                f64::from(app.rows) * app.cell_h,
-            ),
-            |size| (size.width.into(), size.height.into()),
-        )
+    app.window.unwrap_or((
+        f64::from(app.cols) * app.cell_w,
+        f64::from(app.rows) * app.cell_h,
+    ))
 }
 
 // A host that does not say where its view is can still move it by a step.
@@ -596,6 +540,7 @@ struct Plotted {
     note: Option<usize>,
     size: (u32, u32),
     cell: (f64, f64),
+    window: Option<(f64, f64)>,
 }
 
 impl Page {
@@ -623,8 +568,21 @@ impl Page {
         }
     }
 
+    // How long until a drawing that waits is due.
+    fn late(&self) -> Option<Duration> {
+        let chart = self.chart.as_ref().filter(|chart| chart.late)?;
+        let wheeled = chart.wheeled.map_or(REST, |wheeled| wheeled.elapsed());
+        Some(REST.saturating_sub(wheeled))
+    }
+
+    // How long until the map may move again.
+    fn rest(&self) -> Duration {
+        let moved = self.chart.as_ref().and_then(|chart| chart.moved);
+        moved.map_or(Duration::ZERO, |moved| STEP.saturating_sub(moved.elapsed()))
+    }
+
     // What the mouse did since the last look.
-    fn pointed(&mut self, app: &mut App, host: Host, window: (f64, f64)) -> Effect {
+    fn pointed(&mut self, app: &mut App, host: Host) -> Effect {
         let reports = self.mouse.take();
         let Some(chart) = &mut self.chart else {
             return Effect::Nothing;
@@ -633,6 +591,7 @@ impl Page {
             return Effect::Nothing;
         };
         let size = chart::size(app);
+        let window = window(app);
         let mut camera = app.camera;
         for report in reports {
             let at = chart::share(app, host, report, window);
@@ -683,7 +642,7 @@ impl Page {
         }
         if camera != app.camera {
             app.update(Msg::Look(camera))
-        } else if chart.over != chart.marked {
+        } else if chart.over != chart.marked || self.late() == Some(Duration::ZERO) {
             Effect::Redraw
         } else {
             Effect::Nothing
@@ -715,15 +674,20 @@ impl Page {
         if chart.looked != Some(app.camera) {
             session.stylesheet(self.id, "look", Some(&chart::look(app.camera)))?;
             chart.looked = Some(app.camera);
+            chart.moved = Some(Instant::now());
         }
         if chart.marked != chart.over {
             let sheet = chart.over.and_then(|id| chart::over(app, id));
             session.stylesheet(self.id, "over", sheet.as_deref())?;
             chart.marked = chart.over;
         }
-        let level = view::graph::level_under(app.camera);
-        let zoom = view::graph::zoom_at(level);
-        let at = match self.plots.iter().position(|(drawn, ..)| *drawn == zoom) {
+        let zoom = view::graph::zoom_at(view::graph::level_under(app.camera));
+        let resting = chart
+            .wheeled
+            .is_none_or(|wheeled| wheeled.elapsed() >= REST);
+        let ready = self.plots.iter().position(|(drawn, ..)| *drawn == zoom);
+        chart.late = !resting && chart.drawn.is_some() && chart.drawn != ready;
+        let at = match chart.drawn.filter(|_| chart.late).or(ready) {
             Some(at) => at,
             None => {
                 let plot = Plot::new(app, host, scope, chart::size(app), zoom);
@@ -732,10 +696,15 @@ impl Page {
                 self.plots.len() - 1
             }
         };
-        if chart.drawn != Some(at) {
-            let (_, plot, links) = &self.plots[at];
-            session.render(self.id, host.chart(app, plot, links, level))?;
-            chart.drawn = Some(at);
+        let (zoom, plot, links) = &self.plots[at];
+        let level = view::graph::level_under(Camera {
+            zoom: *zoom,
+            ..app.camera
+        });
+        let apart = plot.apart(chart.over);
+        if (chart.drawn, chart.apart) != (Some(at), apart) {
+            session.render(self.id, host.chart(app, plot, links, level, apart))?;
+            (chart.drawn, chart.apart) = (Some(at), apart);
         }
         Ok(())
     }
@@ -778,6 +747,7 @@ impl Page {
             note: app.current_id(),
             size: (app.cols, app.rows),
             cell: (app.cell_w, app.cell_h),
+            window: app.window,
         };
         if self.chart.is_some() {
             return self.draw_chart(session, app, host, wanted);
@@ -845,10 +815,11 @@ fn open_surface(
     } else {
         Tracking::Off
     }))?;
-    if charted {
+    if charted && !host.overlay {
         session.write_raw(chart::make_room(app, host).as_bytes())?;
     }
     let options = match host.layout {
+        _ if charted && host.overlay => SurfaceOptions::screen().role(view::OVERLAY_ROLE),
         _ if charted => SurfaceOptions::flow(),
         Layout::Split => SurfaceOptions::screen(),
         Layout::Row => SurfaceOptions::inline(),
@@ -1051,7 +1022,7 @@ mod tests {
                 Some(Input::Msg(msg, _)) => self.app.update(msg),
                 Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
                 Some(Input::Event(event)) => self.sf.scrolled(&mut self.app, &event),
-                None => self.sf.pointed(&mut self.app, self.host, WINDOW),
+                None => self.sf.pointed(&mut self.app, self.host),
                 _ => Effect::Nothing,
             };
             if !self.host.charted(&self.app) {
@@ -1173,6 +1144,7 @@ mod tests {
         let mut app = charted(name, r#""el""#).app;
         app.resize(200, Some(8.));
         app.set_rows(50, Some(16.));
+        app.window = Some(WINDOW);
         app.camera = Camera::HOME;
         Bench::with(kinds, r#""scroll","styles","blobs","flow""#, app)
     }
@@ -1188,6 +1160,36 @@ mod tests {
         assert!(now_x.abs_diff(x) <= 9 && now_y.abs_diff(y) <= 9);
         bench.mouse(&format!("<65;{x};{y}M").repeat(9));
         assert_eq!(bench.app.camera, Camera::HOME);
+    }
+
+    #[test]
+    fn a_window_of_other_pixels_is_measured_again() {
+        let mut bench = moused("measured", r#""el","split","scroll""#);
+        let bars = |bench: &Bench| chart::bars(&bench.app, bench.host, window(&bench.app));
+        let before = bars(&bench);
+        bench.app.window = Some((WINDOW.0, WINDOW.1 * 1.03));
+        assert_ne!(bars(&bench), before);
+        let plotted = |bench: &Bench| bench.sf.plotted.as_ref().unwrap().window;
+        assert_eq!(plotted(&bench), Some(WINDOW));
+        bench
+            .sf
+            .render(&mut bench.session, &bench.app, bench.host)
+            .unwrap();
+        assert_eq!(plotted(&bench), bench.app.window);
+    }
+
+    #[test]
+    fn a_drawing_for_another_zoom_waits_for_the_wheel_to_rest() {
+        let mut bench = moused("rested", r#""el","split","scroll""#);
+        let (x, y) = bench.dot(1);
+        let sent = bench.mouse(&format!("<64;{x};{y}M").repeat(20));
+        assert!(bench.app.camera.zoom > Camera::STEP);
+        assert!(sent.is_empty() && bench.sf.plots.len() == 1, "{sent:?}");
+        assert!(bench.sf.late().is_some_and(|left| left <= REST));
+        std::thread::sleep(REST);
+        assert_eq!(bench.sf.late(), Some(Duration::ZERO));
+        assert!(!bench.turn(None).is_empty());
+        assert_eq!((bench.sf.plots.len(), bench.sf.late()), (2, None));
     }
 
     #[test]

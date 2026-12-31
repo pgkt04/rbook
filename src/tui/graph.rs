@@ -515,6 +515,14 @@ impl Tui {
         if let Some(at) = points[picked] {
             buf[at].modifier.insert(Modifier::REVERSED);
         }
+        // A blank between links in their color does not end a run of it, which saves a
+        // third of what a frame sends.
+        for at in area.positions() {
+            let cell = &mut buf[at];
+            if cell.symbol() == " " && cell.modifier.is_empty() {
+                cell.fg = Color::DarkGray;
+            }
+        }
         names
     }
 }

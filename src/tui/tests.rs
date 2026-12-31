@@ -711,51 +711,6 @@ fn dragging_moves_the_map_with_the_pointer_and_opens_nothing() {
 }
 
 #[test]
-fn the_graph_alone_takes_raw_reports_and_ends_when_a_note_opens() {
-    let mut app = web("alone").app;
-    app.update(Msg::Graph(Scope::All));
-    let mut graph = Graph::new(app);
-    let report = |act, at: Position| Report {
-        act,
-        x: u32::from(at.x) + 1,
-        y: u32::from(at.y) + 1,
-    };
-    let at = drawn(&mut graph.0, 0).expect("in view");
-    for _ in 0..8 {
-        let _ = graph.pointer(report(Act::WheelUp, at));
-    }
-    assert!(graph.app().camera.zoom > 1.5);
-    let from = drawn(&mut graph.0, 0).expect("in view");
-    let to = Position::new(from.x + 6, from.y + 2);
-    let _ = graph.pointer(report(Act::Press, from));
-    let _ = graph.pointer(report(Act::Move { held: true }, to));
-    let _ = graph.pointer(report(Act::Release, to));
-    let now = drawn(&mut graph.0, 0).expect("in view");
-    assert!(now.x.abs_diff(to.x) <= 1 && now.y.abs_diff(to.y) <= 1);
-    assert_eq!(graph.app().screen, Screen::Graph(Scope::All));
-
-    let typed = |text: &str| Key {
-        text: Some(text.into()),
-        ..Key::named(text)
-    };
-    let _ = graph.key(&typed("0"));
-    assert_eq!(graph.app().camera, Camera::HOME);
-    let at = drawn(&mut graph.0, 0).expect("in view");
-    let _ = graph.pointer(report(Act::Press, at));
-    let _ = graph.pointer(report(Act::Release, at));
-    assert_eq!(graph.app().screen, Screen::Note);
-    graph.app().update(Msg::Graph(Scope::All));
-    assert!(graph.key(&typed("q")).is_break());
-    let interrupt = Key {
-        ctrl: true,
-        ..Key::named("c")
-    };
-    assert!(graph.key(&interrupt).is_break());
-    let _ = graph.key(&Key::named("escape"));
-    assert_eq!(graph.app().screen, Screen::Note);
-}
-
-#[test]
 fn a_far_drag_never_leaves_the_map() {
     let mut tui = web("far");
     for (to, sign) in [((0, 0), "up and left"), ((99, 29), "down and right")] {

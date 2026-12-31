@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use tern_sdk::ui::{self, Node, html};
@@ -18,6 +19,10 @@ pub const TOP: i32 = 5;
 // How far apart the places a double click can zoom in at are, unless that makes too many.
 const CELL: f32 = 150.;
 const CELLS: f32 = 600.;
+// A host looks at the style of every element again at each step of a map. Where the
+// terminal's mouse moves the map a note need not be one to be clicked, so past this many
+// they are part of the drawing, and only those with a name to show are elements too.
+const CROWD: usize = 120;
 
 fn level(camera: Camera) -> i32 {
     let level = camera.zoom.log(Camera::STEP).round() as i32;
@@ -119,6 +124,8 @@ const TINTS: [&str; 8] = [
 ];
 // Tern draws an SVG without a theme color twice, to find what ground it reads on.
 const PLAIN: &str = "var(--muted, #8c97aa)";
+// A note in no folder, as in the sheet.
+const BARE: &str = "#8c97aa";
 
 // The links are drawn under the notes. The drawing stretches with the plane, but its
 // lines keep their width. As the zoom grows a crowd fades behind the open note's own
@@ -129,11 +136,13 @@ pub struct Plot {
     pub links: Vec<String>,
     pub(super) dots: Vec<Dot>,
     pub(super) size: (f32, f32),
+    crowd: bool,
 }
 
 pub(super) struct Dot {
     pub(super) id: usize,
     class: String,
+    named: bool,
     // A share of the map each way.
     pub(super) at: (f32, f32),
     pub(super) radius: f32,
@@ -148,9 +157,9 @@ impl Plot {
         let near = current.map_or(&[][..], |id| graph.neighbors(id));
         let size = (view.0 * zoom, view.1 * zoom);
         let count = map.nodes.len();
-        let crowd = ((view.0 * view.1 / count.max(1) as f32).sqrt() / 48.).clamp(0.55, 1.);
+        let room = ((view.0 * view.1 / count.max(1) as f32).sqrt() / 48.).clamp(0.55, 1.);
         // Dots grow far less than the plane, or they would leave no room for names.
-        let crowd = (crowd * zoom.powf(0.2)).min(1.);
+        let grown = (room * zoom.powf(0.2)).min(1.);
         let (side, end) = if app.narrow() { (22., 26.) } else { (56., 30.) };
         let long = if count > 60 { 110. } else { 185. };
         let fitted: Vec<_> = map
@@ -159,15 +168,14 @@ impl Plot {
             .map(|(x, y)| (snap(x + side, view.0), snap(y + end, view.1)))
             .collect();
         let spots: Vec<_> = fitted.iter().map(|(x, y)| (x * zoom, y * zoom)).collect();
-        let radii: Vec<_> = map
-            .nodes
-            .iter()
-            .map(|n| match n.degree {
-                0 => 2. * crowd,
-                degree => ((2.4 + 1.7 * (degree as f32).sqrt()) * crowd).min(13.),
-            })
-            .map(|r| (2. * r).round().max(2.) / 2.)
-            .collect();
+        let radius = |degree: usize, scale: f32| {
+            let full = match degree {
+                0 => 2. * scale,
+                degree => ((2.4 + 1.7 * (degree as f32).sqrt()) * scale).min(13.),
+            };
+            (2. * full).round().max(2.) / 2.
+        };
+        let radii: Vec<_> = map.nodes.iter().map(|n| radius(n.degree, grown)).collect();
         let mut order: Vec<_> = (0..count).collect();
         order.sort_unstable_by_key(|&i| {
             let node = &map.nodes[i];
@@ -220,6 +228,7 @@ impl Plot {
             dots.push(Dot {
                 id: node.id,
                 class,
+                named: named[i].is_some(),
                 at: (spots[i].0 / size.0, spots[i].1 / size.1),
                 radius: radii[i],
             });
@@ -228,11 +237,23 @@ impl Plot {
         let lit = |a, b| scope == Scope::All && (is_current(a) || is_current(b));
         let fade = if count > 60 { 0.1 + 0.9 / zoom } else { 1. };
         let fade = host.reports.then_some(fade);
+        let crowd = host.charted(app) && count > CROWD;
+        // Tern shapes the lines again in every frame if they are to keep their width. A map
+        // that the mouse moves has a drawing for each zoom, so there they have the width for
+        // it: between two zooms they are a fifth off at most.
+        let pen = (host.reports && host.charted(app)).then_some(1.2 * zoom);
+        // The one drawing rsttyd gets has them as they are at the first zoom.
+        let wide = |i: usize| match pen {
+            Some(_) => radii[i],
+            None => radius(map.nodes[i].degree, room),
+        };
+        let marks = crowd.then(|| marks(&fitted, &tints, wide, pen));
         Plot {
             scope,
-            links: links(&map.edges, &fitted, view, &tints, lit, fade),
+            links: links(&map.edges, &fitted, view, &tints, lit, (fade, pen), marks),
             dots,
             size: view,
+            crowd,
         }
     }
 }
@@ -292,13 +313,47 @@ pub fn size(app: &App, host: Host, scope: Scope) -> (f32, f32) {
     (width.max(240.) as f32, height.max(200.) as f32)
 }
 
+fn stroke(wide: f32, pen: Option<f32>) -> String {
+    match pen {
+        Some(scale) => format!("stroke-width=\"{:.3}\"", wide / scale),
+        None => format!("stroke-width=\"{wide}\" vector-effect=\"non-scaling-stroke\""),
+    }
+}
+
+// Notes as points of round lines, whose width the stretched drawing keeps.
+fn marks(
+    spots: &[(f32, f32)],
+    tints: &[Option<usize>],
+    radius: impl Fn(usize) -> f32,
+    pen: Option<f32>,
+) -> String {
+    let mut paths = BTreeMap::<_, String>::new();
+    for (i, (x, y)) in spots.iter().enumerate() {
+        let wide = (2. * radius(i)) as u32;
+        let path = paths.entry((wide, tints[i])).or_default();
+        write!(path, "M{x:.2} {y:.2}h.01").unwrap();
+    }
+    let mut svg = String::new();
+    for ((wide, tint), path) in paths {
+        let color = tint.map_or(BARE, |tint| TINTS[tint]);
+        write!(
+            svg,
+            "<path d=\"{path}\" stroke=\"{color}\" stroke-linecap=\"round\" {}/>",
+            stroke(wide as f32, pen)
+        )
+        .unwrap();
+    }
+    svg
+}
+
 fn links(
     edges: &[(usize, usize)],
     spots: &[(f32, f32)],
     (width, height): (f32, f32),
     tints: &[Option<usize>],
     lit: impl Fn(usize, usize) -> bool,
-    fade: Option<f32>,
+    (fade, pen): (Option<f32>, Option<f32>),
+    marks: Option<String>,
 ) -> Vec<String> {
     let between = TINTS.len();
     let mut paths = vec![String::new(); TINTS.len() + 1];
@@ -315,7 +370,7 @@ fn links(
         write!(path, "M{:.2} {:.2}L{:.2} {:.2}", from.0, from.1, to.0, to.1).unwrap();
     }
     let few = edges.len() < 60;
-    let drawing = |layers: &[(&[String], f32, f32)]| {
+    let drawing = |layers: &[(&[String], f32, f32)], marks: &str| {
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
              viewBox=\"0 0 {width} {height}\" preserveAspectRatio=\"none\" fill=\"none\" \
@@ -331,24 +386,25 @@ fn links(
                 let color = TINTS.get(tint).unwrap_or(&PLAIN);
                 write!(
                     svg,
-                    "<path d=\"{path}\" stroke=\"{color}\" stroke-width=\"{line}\" \
-                     stroke-opacity=\"{opacity}\" vector-effect=\"non-scaling-stroke\"/>"
+                    "<path d=\"{path}\" stroke=\"{color}\" stroke-opacity=\"{opacity}\" {}/>",
+                    stroke(*line, pen)
                 )
                 .unwrap();
             }
         }
+        svg.push_str(marks);
         svg.push_str("</svg>");
         svg
     };
     let opacity = if few { 0.6 } else { 0.38 } * fade.unwrap_or(1.);
     let passing = (&paths[..], 1.1, opacity);
     let own = (&bright[..], 1.5, 0.8);
-    if fade.is_some() {
-        vec![drawing(&[passing, own])]
-    } else if bright.iter().all(String::is_empty) {
-        vec![drawing(&[passing])]
+    let alone = marks.is_none() && bright.iter().all(String::is_empty);
+    let marks = marks.unwrap_or_default();
+    if fade.is_some() || alone {
+        vec![drawing(&[passing, own], &marks)]
     } else {
-        vec![drawing(&[passing]), drawing(&[own])]
+        vec![drawing(&[passing], ""), drawing(&[own], &marks)]
     }
 }
 
@@ -427,9 +483,18 @@ pub(super) fn pictures(host: Host, plot: &Plot, links: &[String]) -> Vec<Node<Ms
         .collect()
 }
 
-pub(super) fn dots(app: &App, plot: &Plot) -> Vec<Node<Msg>> {
+impl Plot {
+    // The note under the pointer if it is only drawn, and must be an element to stand out.
+    pub fn apart(&self, over: Option<usize>) -> Option<usize> {
+        let drawn = |id: &usize| self.dots.iter().any(|dot| dot.id == *id && !dot.named);
+        over.filter(|id| self.crowd && drawn(id))
+    }
+}
+
+pub(super) fn dots(app: &App, plot: &Plot, apart: Option<usize>) -> Vec<Node<Msg>> {
     let notes = app.vault.notes();
-    let dots = plot.dots.iter().map(|dot| {
+    let shown = |dot: &&Dot| !plot.crowd || dot.named || Some(dot.id) == apart;
+    let dots = plot.dots.iter().filter(shown).map(|dot| {
         let path = &notes[dot.id];
         html::el("button")
             .key(format!("n{}", dot.id))
@@ -468,7 +533,7 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
     let plane = plane
         .children(pictures(host, plot, links))
         .child(ground(app.camera, host, plot.size))
-        .children(dots(app, plot));
+        .children(dots(app, plot, None));
     let view: Node<Msg> = if host.reports {
         let view = ui::scroll().key("view").role("rbook.view");
         view.prop("report", true).child(plane).into()

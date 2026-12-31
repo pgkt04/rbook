@@ -118,6 +118,16 @@ pub fn bars(app: &App, host: Host, window: (f64, f64)) -> String {
          .page > .chart{{left:{left};width:{wide};\
          top:calc({top} + {head} * {line});height:calc({map} * {line})}}"
     );
+    // Below the pane is the status line of rmux.
+    if host.overlay {
+        write!(
+            css,
+            ".page{{bottom:auto;height:calc({top} + {} * {line})}}\
+             .page > .foot{{height:calc({foot} * {line})}}",
+            rows.all
+        )
+        .unwrap();
+    }
     // rsttyd reports no tap, so on a touch screen the notes take it. Tern refuses the query.
     if host.layout == Layout::Row {
         write!(
@@ -169,13 +179,14 @@ pub fn page(
     plot: &Plot,
     links: &[String],
     level: i32,
+    apart: Option<usize>,
     [top, dock]: [Node<Msg>; 2],
 ) -> Node<Msg> {
     let map = html::div()
         .key("map")
         .class(format!("map z{level}"))
         .children(graph::pictures(host, plot, links))
-        .children(graph::dots(app, plot));
+        .children(graph::dots(app, plot, apart));
     let page = html::div()
         .key("page")
         .class("page")

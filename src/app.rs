@@ -120,6 +120,8 @@ pub struct App {
     pub rows: u32,
     pub cell_w: f64,
     pub cell_h: f64,
+    // The window in the pixels mouse reports count in, where the terminal says.
+    pub window: Option<(f64, f64)>,
 }
 
 pub const NARROW_PX: f64 = 600.0;
@@ -145,6 +147,7 @@ impl App {
             rows: 24,
             cell_w: DEFAULT_CELL_W,
             cell_h: DEFAULT_CELL_H,
+            window: None,
         }
     }
 
