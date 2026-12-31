@@ -27,6 +27,7 @@ use tern_sdk::Key;
 
 use crate::app::{App, Effect, Find, Msg, Screen};
 use crate::graph::{Camera, Scope};
+use crate::mouse::{Act, Report};
 use crate::search::TextHit;
 use crate::vault::Entry;
 
@@ -63,6 +64,72 @@ pub fn run(app: App) -> io::Result<()> {
         if flow.is_break() {
             return Ok(());
         }
+    }
+}
+
+// The graph alone, for a program that reads the terminal itself.
+pub struct Graph(Tui);
+
+impl Graph {
+    pub fn new(app: App) -> Graph {
+        let mut tui = Tui::new(app);
+        if let Screen::Graph(scope) = tui.app.screen {
+            tui.start(scope);
+        }
+        Graph(tui)
+    }
+
+    pub fn draw(&mut self, frame: &mut ratatui::Frame) {
+        self.0.draw(frame);
+    }
+
+    pub fn key(&mut self, key: &Key) -> ControlFlow<()> {
+        let code = match (key.name.as_str(), key.typed()) {
+            ("enter", _) => KeyCode::Enter,
+            ("escape", _) => KeyCode::Esc,
+            ("backspace", _) => KeyCode::Backspace,
+            ("tab", _) => KeyCode::Tab,
+            ("up", _) => KeyCode::Up,
+            ("down", _) => KeyCode::Down,
+            ("left", _) => KeyCode::Left,
+            ("right", _) => KeyCode::Right,
+            (name, typed) => match typed.unwrap_or(name).chars().next() {
+                Some(char) if typed.is_some() || name.len() == char.len_utf8() => {
+                    KeyCode::Char(char)
+                }
+                _ => return ControlFlow::Continue(()),
+            },
+        };
+        let mut modifiers = KeyModifiers::NONE;
+        modifiers.set(KeyModifiers::CONTROL, key.ctrl);
+        modifiers.set(KeyModifiers::ALT, key.alt);
+        self.0.handle(Event::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    pub fn pointer(&mut self, report: Report) -> ControlFlow<()> {
+        let kind = match report.act {
+            Act::Press => MouseEventKind::Down(MouseButton::Left),
+            Act::Move { held: true } => MouseEventKind::Drag(MouseButton::Left),
+            Act::Move { held: false } => MouseEventKind::Moved,
+            Act::Release => MouseEventKind::Up(MouseButton::Left),
+            Act::WheelUp => MouseEventKind::ScrollUp,
+            Act::WheelDown => MouseEventKind::ScrollDown,
+        };
+        let cell = |at: u32| u16::try_from(at.saturating_sub(1)).unwrap_or(u16::MAX);
+        self.0.handle(Event::Mouse(MouseEvent {
+            kind,
+            column: cell(report.x),
+            row: cell(report.y),
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    pub fn app(&mut self) -> &mut App {
+        &mut self.0.app
+    }
+
+    pub fn into_app(self) -> App {
+        self.0.app
     }
 }
 
@@ -257,6 +324,14 @@ impl Tui {
         };
         tui.row.at = tui.first_row("");
         tui
+    }
+
+    fn start(&mut self, scope: Scope) {
+        self.names.clear();
+        self.node = match scope {
+            Scope::All => self.app.current_id().unwrap_or(0),
+            Scope::Local => 0,
+        };
     }
 
     fn handle(&mut self, event: Event) -> ControlFlow<()> {
@@ -542,11 +617,7 @@ impl Tui {
                     self.stop_typing()?;
                 }
                 if let Msg::Graph(scope) = msg {
-                    self.names.clear();
-                    self.node = match scope {
-                        Scope::All => self.app.current_id().unwrap_or(0),
-                        Scope::Local => 0,
-                    };
+                    self.start(scope);
                 }
                 let hit = matches!(msg, Msg::OpenHit(..));
                 let flow = self.update(|app| app.update(msg));

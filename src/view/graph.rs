@@ -14,7 +14,7 @@ const GRID: u16 = STEPS * STEPS;
 
 pub const MIDDLE: (f32, f32) = (0.5, 0.5);
 // The highest power of `Camera::STEP` drawn.
-const TOP: i32 = 5;
+pub const TOP: i32 = 5;
 // How far apart the places a double click can zoom in at are, unless that makes too many.
 const CELL: f32 = 150.;
 const CELLS: f32 = 600.;
@@ -22,6 +22,17 @@ const CELLS: f32 = 600.;
 fn level(camera: Camera) -> i32 {
     let level = camera.zoom.log(Camera::STEP).round() as i32;
     level.min(TOP)
+}
+
+// The highest zoom drawn that is not past the camera's, so that names have the room
+// they were given.
+pub fn level_under(camera: Camera) -> i32 {
+    let level = (camera.zoom.log(Camera::STEP) + 0.001).floor() as i32;
+    level.min(TOP)
+}
+
+pub fn zoom_at(level: i32) -> f32 {
+    Camera::STEP.powi(level)
 }
 
 // Zooms in whole steps only, so there are few drawings to make and keep.
@@ -62,7 +73,7 @@ pub fn beyond(scope: Scope, key: &Key) -> Option<String> {
         .then(|| node(scope, &format!("frame.{side}")))
 }
 
-fn key(scope: Scope) -> &'static str {
+pub fn key(scope: Scope) -> &'static str {
     match scope {
         Scope::Local => "local",
         Scope::All => "all",
@@ -116,24 +127,25 @@ const PLAIN: &str = "var(--muted, #8c97aa)";
 pub struct Plot {
     pub scope: Scope,
     pub links: Vec<String>,
-    dots: Vec<Dot>,
-    size: (f32, f32),
+    pub(super) dots: Vec<Dot>,
+    pub(super) size: (f32, f32),
 }
 
-struct Dot {
-    id: usize,
+pub(super) struct Dot {
+    pub(super) id: usize,
     class: String,
+    // A share of the map each way.
+    pub(super) at: (f32, f32),
+    pub(super) radius: f32,
 }
 
 impl Plot {
-    pub fn new(app: &App, host: Host, scope: Scope) -> Plot {
+    pub fn new(app: &App, host: Host, scope: Scope, view: (f32, f32), zoom: f32) -> Plot {
         let map = app.map(scope);
         let graph = app.graph();
         let current = app.current_id();
         let is_current = |i: usize| Some(map.nodes[i].id) == current;
         let near = current.map_or(&[][..], |id| graph.neighbors(id));
-        let zoom = app.camera.zoom;
-        let view = size(app, host, scope);
         let size = (view.0 * zoom, view.1 * zoom);
         let count = map.nodes.len();
         let crowd = ((view.0 * view.1 / count.max(1) as f32).sqrt() / 48.).clamp(0.55, 1.);
@@ -205,7 +217,12 @@ impl Plot {
                 None if spots[i].0 < size.0 / 2. => " right",
                 None => " left",
             });
-            dots.push(Dot { id: node.id, class });
+            dots.push(Dot {
+                id: node.id,
+                class,
+                at: (spots[i].0 / size.0, spots[i].1 / size.1),
+                radius: radii[i],
+            });
         }
         let tints: Vec<_> = map.nodes.iter().map(|n| graph.tint(n.id)).collect();
         let lit = |a, b| scope == Scope::All && (is_current(a) || is_current(b));
@@ -260,7 +277,7 @@ fn legend_lines(app: &App, scope: Scope, room: f64) -> f64 {
 
 // The room between the head and the dock. The drawing stretches over the
 // little this is off by.
-fn size(app: &App, host: Host, scope: Scope) -> (f32, f32) {
+pub fn size(app: &App, host: Host, scope: Scope) -> (f32, f32) {
     let widest = match host.layout {
         Layout::Split => f64::INFINITY,
         Layout::Row => 880.,
@@ -343,7 +360,8 @@ pub struct Aim {
     pub jump: bool,
 }
 
-pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [Node<Msg>; 2] {
+// `free`: the map moves without a frame, so the sheet has the zoom, not the buttons.
+pub(super) fn controls(app: &App, plot: &Plot, free: bool) -> Node<Msg> {
     let map = app.map(plot.scope);
     let scope = |label: &str, key: &str, scope: Scope| {
         ui::button(label)
@@ -364,7 +382,7 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
         let count = format!("{} notes · {} links", map.nodes.len(), map.edges.len());
         controls = controls.child(muted("count", count));
     } else {
-        controls = controls.child(zooms(app.camera));
+        controls = controls.child(zooms(app.camera, free));
     }
     let folders = legend(app, plot.scope).map(|(tint, folder)| {
         html::span(folder)
@@ -378,8 +396,12 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
     };
     controls = controls.child(html::div().key("folders").class(class).children(folders));
     if !app.narrow() {
-        controls = controls.child(zooms(app.camera));
+        controls = controls.child(zooms(app.camera, free));
     }
+    controls.into()
+}
+
+pub(super) fn pictures(host: Host, plot: &Plot, links: &[String]) -> Vec<Node<Msg>> {
     let crowd = if !host.reports && plot.dots.len() > 60 {
         "rbook.links.crowd"
     } else {
@@ -389,7 +411,7 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
         ("links", crowd, "Links between the notes"),
         ("own", "rbook.links", "Links of the open note"),
     ];
-    let pictures = kinds
+    kinds
         .into_iter()
         .zip(links)
         .map(|((key, role, alt), blob)| {
@@ -400,7 +422,12 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
                 .alt(alt)
                 .w(f64::from(plot.size.0))
                 .h(f64::from(plot.size.1))
-        });
+                .into()
+        })
+        .collect()
+}
+
+pub(super) fn dots(app: &App, plot: &Plot) -> Vec<Node<Msg>> {
     let notes = app.vault.notes();
     let dots = plot.dots.iter().map(|dot| {
         let path = &notes[dot.id];
@@ -410,7 +437,12 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
             .attr("data-name", stem(path))
             .aria(path.as_str())
             .on_click(Msg::OpenNode(dot.id))
+            .into()
     });
+    dots.collect()
+}
+
+pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [Node<Msg>; 2] {
     let half = 0.5 / aim.camera.zoom;
     let eye = place(step(aim.camera.x - half, 1.), step(aim.camera.y - half, 1.));
     let eye = html::div().key("eye").class(format!("eye {eye}"));
@@ -434,9 +466,9 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
             .child(html::div().key("strips").class("strips").children(strips));
     }
     let plane = plane
-        .children(pictures)
+        .children(pictures(host, plot, links))
         .child(ground(app.camera, host, plot.size))
-        .children(dots);
+        .children(dots(app, plot));
     let view: Node<Msg> = if host.reports {
         let view = ui::scroll().key("view").role("rbook.view");
         view.prop("report", true).child(plane).into()
@@ -449,7 +481,7 @@ pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [
         let mark = if aim.jump { zoom + " jump" } else { zoom };
         net = net.child(html::div().key("mark").class(mark));
     }
-    [controls.into(), net.child(view).into()]
+    [controls(app, plot, false), net.child(view).into()]
 }
 
 // A double click names the node it hit and no more, so the ground is made of cells.
@@ -487,8 +519,7 @@ fn ground(camera: Camera, host: Host, size: (f32, f32)) -> Node<Msg> {
         .into()
 }
 
-fn zooms(camera: Camera) -> Node<Msg> {
-    let to = |zoom: f32| Msg::Look(camera.zoom_to(zoom, MIDDLE));
+fn zooms(camera: Camera, free: bool) -> Node<Msg> {
     let button = |label: &str, key: &str, aria: &str| {
         ui::button(label)
             .key(key)
@@ -497,20 +528,25 @@ fn zooms(camera: Camera) -> Node<Msg> {
             .aria(aria)
     };
     let (out, top) = (level(camera) == 0, level(camera) == TOP);
-    let now = format!("{:.0}%", camera.zoom * 100.);
+    let (out, top) = (out && !free, top && !free);
+    let now = if free {
+        String::new()
+    } else {
+        format!("{:.0}%", camera.zoom * 100.)
+    };
     html::div()
         .key("zoom")
         .class("zooms")
         .child(
             button("−", "out", "Zoom out")
                 .disabled(out)
-                .on_click(to(camera.zoom / Camera::STEP)),
+                .on_click(Msg::Zoom(1. / Camera::STEP)),
         )
         .child(html::span(now).key("now").class("now"))
         .child(
             button("+", "in", "Zoom in")
                 .disabled(top)
-                .on_click(to(camera.zoom * Camera::STEP)),
+                .on_click(Msg::Zoom(Camera::STEP)),
         )
         .child(
             button("Fit", "fit", "Show the whole graph")

@@ -1,0 +1,36 @@
+.page {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--paper);
+  pointer-events: none !important;
+  --ink: var(--t1, var(--sf-text, #e6e9ef));
+  --paper: var(--tv-bg, var(--bg, light-dark(#ffffff, #14171e)));
+}
+.page > .top, .page > .foot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 10px 16px;
+  background: var(--paper);
+  pointer-events: auto;
+}
+.page > .top { top: 0; }
+.page > .foot { bottom: 0; justify-content: flex-end; }
+.page > .chart {
+  position: absolute;
+  pointer-events: none;
+}
+.map {
+  position: absolute;
+  top: 0;
+  left: 0;
+  user-select: none;
+  pointer-events: none;
+}
+.map > .dot { pointer-events: none; }

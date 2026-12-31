@@ -12,6 +12,8 @@ use crate::vault::{self, Vault};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Look(Camera),
+    // Zooms by a factor around the middle.
+    Zoom(f32),
     OpenDir(String),
     OpenNote(String),
     Graph(Scope),
@@ -230,6 +232,10 @@ impl App {
                 self.list_hidden = false;
                 self.screen = Screen::List;
                 Effect::Top
+            }
+            Msg::Zoom(by) => {
+                self.camera = self.camera.zoom_to(self.camera.zoom * by, (0.5, 0.5));
+                Effect::Redraw
             }
             Msg::Look(camera) => {
                 self.camera = camera;

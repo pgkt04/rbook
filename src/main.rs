@@ -2,6 +2,7 @@ mod app;
 mod doc;
 mod graph;
 mod links;
+mod mouse;
 mod plain;
 mod search;
 mod tui;
@@ -13,22 +14,31 @@ use std::env;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
+use std::time::{Duration, Instant};
 
-use tern_sdk::wire::{RevealAt, ScrollBy, blob_id, feature};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use tern_sdk::term::{self, Tty};
+use tern_sdk::wire::{RevealAt, ScrollBy, blob_id, feature, kind};
 use tern_sdk::{
     Capabilities, Event, Font, Input, Key, Options, Session, Surface, SurfaceOptions, Waker,
 };
 
 use crate::app::{App, Effect, Msg};
 use crate::graph::{Camera, Scope};
+use crate::mouse::{Act, Mouse, Tap, Tracking};
 use crate::search::TextIndex;
 use crate::vault::Vault;
 use crate::view::graph::{Aim, Plot};
-use crate::view::{Host, Layout};
+use crate::view::{Host, Layout, chart};
 
 const USAGE: &str = "usage: rbook [DIR] [NOTE]
        rbook tui [DIR] [NOTE]
@@ -44,6 +54,10 @@ rbook looks for a new release at most once a day and says when there is one;
 set RBOOK_NO_UPDATE_CHECK=1 to turn that off";
 const MAX_REOPENS: u32 = 3;
 const EIO: i32 = 5;
+// How far the pointer may slip, in pixels, before a click is a drag.
+const SLIP: f32 = 4.;
+// A cell this high is one of a dense screen.
+const DENSE_CELL_H: f64 = 28.;
 
 enum Stop {
     Quit,
@@ -106,9 +120,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         None => None,
     };
+    let mouse = Mouse::default();
     let connect = || {
         let options = Options::new().app("rbook").version(update::CURRENT);
-        let session = Session::<Msg>::connect(options)?;
+        let session = if !direct() {
+            Session::<Msg>::connect(options)?
+        } else if term::is_tty() {
+            Session::with_terminal(Tap::new(Tty::open()?, mouse.clone()), options)?
+        } else {
+            None
+        };
         Ok::<_, tern_sdk::Error>(session.filter(|session| Host::draws(session.caps())))
     };
     let stdin_tty = io::stdin().is_terminal();
@@ -124,7 +145,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     waker.wake();
                 }
             });
-            serve(session, app)
+            serve(session, app, &mouse)
         }
         Mode::Tui => {
             let app = start(vault, newer, note);
@@ -136,6 +157,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Mode::Print => print(&vault, note.as_deref(), newer),
     }
+}
+
+// Whether the SDK would talk to the terminal itself. In a multiplexer it does more than
+// that, so there it opens the terminal and the mouse is not read.
+fn direct() -> bool {
+    let set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+    !set("TMUX")
+        && !set("STY")
+        && !set("ZELLIJ")
+        && env::var_os("TERN_TSP").is_none_or(|v| v != "0")
 }
 
 fn mode<S, E>(
@@ -297,9 +328,11 @@ fn slash_path(relative: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn serve(mut session: Session<Msg>, app: App) -> Result<(), Box<dyn Error>> {
-    let stopped = run(&mut session, app);
-    let closed = session.close();
+fn serve(mut session: Session<Msg>, app: App, mouse: &Mouse) -> Result<(), Box<dyn Error>> {
+    let stopped = run(&mut session, app, mouse);
+    // Before the session drains its input, or late reports would reach the shell.
+    let quiet = session.write_raw(&mouse.turn(Tracking::Off));
+    let closed = session.close().and(quiet);
     match stopped {
         Ok(Stop::Quit) => Ok(closed?),
         Ok(Stop::GaveUp(why)) => {
@@ -311,10 +344,12 @@ fn serve(mut session: Session<Msg>, app: App) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error> {
+fn run(session: &mut Session<Msg>, mut app: App, mouse: &Mouse) -> Result<Stop, tern_sdk::Error> {
     resize(&mut app, session.caps());
-    let host = Host::of(session.caps());
-    let mut sf = open_surface(session, &app, host)?;
+    let mut host = Host::of(session.caps());
+    host.charts &= direct();
+    host.grids = direct() && env::var_os("RMUX").is_some_and(|value| !value.is_empty());
+    let mut sf = open_surface(session, &app, host, mouse)?;
     let mut reopens = 0;
     let mut last_error: Option<String> = None;
     loop {
@@ -323,10 +358,10 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             None => {
                 let rows = app.rows;
                 resize(&mut app, session.caps());
-                if app.rows != rows || app.text_search() {
-                    Effect::Redraw
-                } else {
-                    Effect::Nothing
+                let window = window(&app);
+                match sf.pointed(&mut app, host, window) {
+                    Effect::Nothing if app.rows != rows || app.text_search() => Effect::Redraw,
+                    effect => effect,
                 }
             }
             Some(Input::Msg(msg, _)) => {
@@ -335,7 +370,7 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             }
             Some(Input::Key(key)) => {
                 reopens = 0;
-                if let Some(edge) = nudge(&app, host, &key) {
+                if let Some(edge) = nudge(&app, host, &key).filter(|_| sf.chart.is_none()) {
                     surface_lost(session.reveal(sf.id, &edge, RevealAt::Nearest))?;
                     Effect::Nothing
                 } else {
@@ -356,18 +391,77 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             Some(Input::Event(event)) => sf.scrolled(&mut app, &event),
             Some(Input::Clipboard(_)) => Effect::Nothing,
         };
+        let effect = if effect != Effect::Quit && host.gridded(&app) {
+            let (back, left) = grid(session, app, mouse)?;
+            app = back;
+            left
+        } else {
+            effect
+        };
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
-        app.camera = view::graph::settle(app.camera);
+        if !host.charted(&app) {
+            app.camera = view::graph::settle(app.camera);
+        }
         if !session.is_open(sf.id) || surface_lost(apply(session, &mut sf, &app, host, effect))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
             }
             reopens += 1;
-            sf = open_surface(session, &app, host)?;
+            sf = open_surface(session, &app, host, mouse)?;
         }
     }
+}
+
+// The alternate screen, for as long as it lives.
+struct Alternate<'a>(&'a Mouse);
+
+impl Alternate<'_> {
+    fn enter(mouse: &Mouse) -> io::Result<Alternate<'_>> {
+        let screen = Alternate(mouse);
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        io::stdout().write_all(&mouse.turn(Tracking::Cells))?;
+        Ok(screen)
+    }
+}
+
+impl Drop for Alternate<'_> {
+    fn drop(&mut self) {
+        let _ = io::stdout().write_all(&self.0.turn(Tracking::Off));
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    }
+}
+
+// Shows the graph as the terminal interface does until it is left, and says how.
+fn grid(
+    session: &mut Session<Msg>,
+    app: App,
+    mouse: &Mouse,
+) -> Result<(App, Effect), tern_sdk::Error> {
+    let mut graph = tui::Graph::new(app);
+    let _screen = Alternate::enter(mouse)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    while matches!(graph.app().screen, app::Screen::Graph(_)) {
+        terminal.draw(|frame| graph.draw(frame))?;
+        let mut flow = match session.next(None)? {
+            Some(Input::Key(key)) => graph.key(&key),
+            Some(_) => ControlFlow::Continue(()),
+            None => {
+                resize(graph.app(), session.caps());
+                ControlFlow::Continue(())
+            }
+        };
+        for report in mouse.take() {
+            if flow.is_continue() && matches!(graph.app().screen, app::Screen::Graph(_)) {
+                flow = graph.pointer(report);
+            }
+        }
+        if flow.is_break() {
+            return Ok((graph.into_app(), Effect::Quit));
+        }
+    }
+    Ok((graph.into_app(), Effect::Top))
 }
 
 fn surface_lost(shown: Result<(), tern_sdk::Error>) -> Result<bool, tern_sdk::Error> {
@@ -402,10 +496,16 @@ fn gone(err: &io::Error) -> bool {
 }
 
 fn resize(app: &mut App, caps: &Capabilities) {
-    app.resize(caps.cols, caps.cell.map(|cell| cell.w));
+    // Tern counts a cell in the screen's own pixels, rsttyd in the page's.
+    let dense = |h: f64| caps.has_kind(kind::SPLIT) && h >= DENSE_CELL_H;
+    let cell = caps.cell.map(|cell| {
+        let scale = if dense(cell.h) { 2. } else { 1. };
+        (cell.w / scale, cell.h / scale)
+    });
+    app.resize(caps.cols, cell.map(|(w, _)| w));
     // Under a screen surface the pty keeps the pane grid's size.
     let rows = ratatui::crossterm::terminal::size().map_or(0, |(_, rows)| rows);
-    app.set_rows(u32::from(rows), caps.cell.map(|cell| cell.h));
+    app.set_rows(u32::from(rows), cell.map(|(_, h)| h));
 }
 
 // Tern's resize event reports only width changes; the pty reports height too.
@@ -433,6 +533,52 @@ struct Page {
     aim: Aim,
     // The view's size when it last rested, and the grid's.
     rested: Option<((f64, f64), (u32, u32))>,
+    mouse: Mouse,
+    // Set while the surface is the one the mouse moves the graph on.
+    chart: Option<Chart>,
+}
+
+#[derive(Default)]
+struct Chart {
+    grab: Option<Grab>,
+    // The note under the pointer.
+    over: Option<usize>,
+    wheeled: Option<Instant>,
+    // What the host was sent: the plot in `plots`, the camera and the note.
+    drawn: Option<usize>,
+    looked: Option<Camera>,
+    marked: Option<usize>,
+}
+
+// A press on the map: a click until it moves.
+struct Grab {
+    at: (f32, f32),
+    camera: Camera,
+    moved: bool,
+}
+
+// Tern turns a wheel's travel into one report a line. rsttyd sends one for each event: a
+// notch is one, a trackpad sends dozens a second.
+fn gain(host: Host, since: Option<Duration>) -> f32 {
+    match (host.layout, since) {
+        (Layout::Split, _) => 1.04,
+        (Layout::Row, Some(since)) if since < Duration::from_millis(80) => 1.03,
+        (Layout::Row, _) => 1.2,
+    }
+}
+
+// The window's size in the pixels mouse reports count in.
+fn window(app: &App) -> (f64, f64) {
+    ratatui::crossterm::terminal::window_size()
+        .ok()
+        .filter(|size| size.width > 0 && size.height > 0)
+        .map_or(
+            (
+                f64::from(app.cols) * app.cell_w,
+                f64::from(app.rows) * app.cell_h,
+            ),
+            |size| (size.width.into(), size.height.into()),
+        )
 }
 
 // A host that does not say where its view is can still move it by a step.
@@ -453,9 +599,11 @@ struct Plotted {
 }
 
 impl Page {
-    fn new(id: Surface) -> Page {
+    fn new(id: Surface, mouse: Mouse, chart: Option<Chart>) -> Page {
         Page {
             id,
+            mouse,
+            chart,
             plotted: None,
             plots: Vec::new(),
             shown: Camera::HOME,
@@ -465,6 +613,131 @@ impl Page {
             },
             rested: None,
         }
+    }
+
+    fn search(&self) -> &'static str {
+        if self.chart.is_some() {
+            chart::SEARCH
+        } else {
+            view::SEARCH
+        }
+    }
+
+    // What the mouse did since the last look.
+    fn pointed(&mut self, app: &mut App, host: Host, window: (f64, f64)) -> Effect {
+        let reports = self.mouse.take();
+        let Some(chart) = &mut self.chart else {
+            return Effect::Nothing;
+        };
+        let Some((_, plot, _)) = chart.drawn.and_then(|at| self.plots.get(at)) else {
+            return Effect::Nothing;
+        };
+        let size = chart::size(app);
+        let mut camera = app.camera;
+        for report in reports {
+            let at = chart::share(app, host, report, window);
+            match report.act {
+                Act::Press => {
+                    chart.grab = Some(Grab {
+                        at,
+                        camera,
+                        moved: false,
+                    });
+                }
+                Act::Move { held: true } => {
+                    let Some(grab) = &mut chart.grab else {
+                        continue;
+                    };
+                    let by = (grab.at.0 - at.0, grab.at.1 - at.1);
+                    grab.moved |= (by.0 * size.0).hypot(by.1 * size.1) > SLIP;
+                    if grab.moved {
+                        camera = grab.camera.pan(by);
+                        chart.over = None;
+                    }
+                }
+                Act::Move { held: false } => {
+                    chart.grab = None;
+                    chart.over = chart::hit(plot, camera, at);
+                }
+                Act::Release => {
+                    let clicked = chart.grab.take().is_some_and(|grab| !grab.moved);
+                    chart.over = chart::hit(plot, camera, at);
+                    if let Some(id) = chart.over.filter(|_| clicked) {
+                        return app.update(Msg::OpenNode(id));
+                    }
+                }
+                Act::WheelUp | Act::WheelDown => {
+                    let now = Instant::now();
+                    let since = chart.wheeled.replace(now).map(|last| now - last);
+                    let by = gain(host, since);
+                    let by = if report.act == Act::WheelUp {
+                        by
+                    } else {
+                        1. / by
+                    };
+                    camera = camera.zoom_to(camera.zoom * by, at);
+                    chart.grab = None;
+                    chart.over = chart::hit(plot, camera, at);
+                }
+            }
+        }
+        if camera != app.camera {
+            app.update(Msg::Look(camera))
+        } else if chart.over != chart.marked {
+            Effect::Redraw
+        } else {
+            Effect::Nothing
+        }
+    }
+
+    fn draw_chart(
+        &mut self,
+        session: &mut Session<Msg>,
+        app: &App,
+        host: Host,
+        wanted: Plotted,
+    ) -> Result<(), tern_sdk::Error> {
+        let Some(chart) = &mut self.chart else {
+            return Ok(());
+        };
+        let scope = wanted.scope;
+        if self.plotted.as_ref() != Some(&wanted) {
+            if self.plotted.is_none() {
+                session.stylesheet(self.id, "graph", Some(&view::graph::stylesheet(host)))?;
+                session.stylesheet(self.id, "chart", Some(chart::STYLE))?;
+            }
+            session.stylesheet(self.id, "bars", Some(&chart::bars(app, host, window(app))))?;
+            self.plotted = Some(wanted);
+            self.plots.clear();
+            chart.drawn = None;
+            chart.over = None;
+        }
+        if chart.looked != Some(app.camera) {
+            session.stylesheet(self.id, "look", Some(&chart::look(app.camera)))?;
+            chart.looked = Some(app.camera);
+        }
+        if chart.marked != chart.over {
+            let sheet = chart.over.and_then(|id| chart::over(app, id));
+            session.stylesheet(self.id, "over", sheet.as_deref())?;
+            chart.marked = chart.over;
+        }
+        let level = view::graph::level_under(app.camera);
+        let zoom = view::graph::zoom_at(level);
+        let at = match self.plots.iter().position(|(drawn, ..)| *drawn == zoom) {
+            Some(at) => at,
+            None => {
+                let plot = Plot::new(app, host, scope, chart::size(app), zoom);
+                let links = send_links(session, &plot)?;
+                self.plots.push((zoom, plot, links));
+                self.plots.len() - 1
+            }
+        };
+        if chart.drawn != Some(at) {
+            let (_, plot, links) = &self.plots[at];
+            session.render(self.id, host.chart(app, plot, links, level))?;
+            chart.drawn = Some(at);
+        }
+        Ok(())
     }
 
     fn scrolled(&mut self, app: &mut App, event: &Event) -> Effect {
@@ -490,6 +763,12 @@ impl Page {
         app: &App,
         host: Host,
     ) -> Result<(), tern_sdk::Error> {
+        if host.charted(app) != self.chart.is_some() {
+            let mouse = self.mouse.clone();
+            session.close_surface(self.id, false)?;
+            *self = open_surface(session, app, host, &mouse)?;
+            return Ok(());
+        }
         let app::Screen::Graph(scope) = app.screen else {
             self.shown = Camera::HOME;
             return session.render(self.id, host.view(app, session.caps().reduce_motion));
@@ -500,6 +779,9 @@ impl Page {
             size: (app.cols, app.rows),
             cell: (app.cell_w, app.cell_h),
         };
+        if self.chart.is_some() {
+            return self.draw_chart(session, app, host, wanted);
+        }
         let camera = app.camera;
         let before = std::mem::replace(&mut self.shown, camera);
         let mut moved = camera != before;
@@ -526,14 +808,9 @@ impl Page {
             .position(|(zoom, ..)| *zoom == camera.zoom);
         let at = drawn.unwrap_or(self.plots.len());
         if drawn.is_none() {
-            let plot = Plot::new(app, host, scope);
-            // Tern hashes a blob itself, but rmux and rsttyd 3.38 drop one that does not
-            // name its id, and the SDK has no field for it: it goes after the type.
-            let mut links = Vec::with_capacity(plot.links.len());
-            for svg in &plot.links {
-                let mime = format!("image/svg+xml;id={}", blob_id(svg.as_bytes()));
-                links.push(session.blob(svg.clone().into_bytes(), Some(&mime))?);
-            }
+            let view = view::graph::size(app, host, scope);
+            let plot = Plot::new(app, host, scope, view, camera.zoom);
+            let links = send_links(session, &plot)?;
             self.plots.push((camera.zoom, plot, links));
         }
         let (_, plot, links) = &self.plots[at];
@@ -546,12 +823,33 @@ impl Page {
     }
 }
 
+// Tern hashes a blob itself, but rmux and rsttyd 3.38 drop one that does not name its id,
+// and the SDK has no field for it: it goes after the type.
+fn send_links(session: &mut Session<Msg>, plot: &Plot) -> Result<Vec<String>, tern_sdk::Error> {
+    let send = |svg: &String| {
+        let mime = format!("image/svg+xml;id={}", blob_id(svg.as_bytes()));
+        session.blob(svg.clone().into_bytes(), Some(&mime))
+    };
+    plot.links.iter().map(send).collect()
+}
+
 fn open_surface(
     session: &mut Session<Msg>,
     app: &App,
     host: Host,
+    mouse: &Mouse,
 ) -> Result<Page, tern_sdk::Error> {
+    let charted = host.charted(app);
+    session.write_raw(&mouse.turn(if charted {
+        Tracking::Pixels
+    } else {
+        Tracking::Off
+    }))?;
+    if charted {
+        session.write_raw(chart::make_room(app, host).as_bytes())?;
+    }
     let options = match host.layout {
+        _ if charted => SurfaceOptions::flow(),
         Layout::Split => SurfaceOptions::screen(),
         Layout::Row => SurfaceOptions::inline(),
     };
@@ -571,10 +869,12 @@ fn open_surface(
         };
         session.stylesheet(sf, "side", Some(side))?;
     }
-    let mut page = Page::new(sf);
+    let mut page = Page::new(sf, mouse.clone(), charted.then(Chart::default));
     page.render(session, app, host)?;
-    session.focus(sf, Some(view::SEARCH))?;
-    session.reveal(sf, view::TOP, RevealAt::Start)?;
+    session.focus(sf, Some(page.search()))?;
+    if !charted {
+        session.reveal(sf, view::TOP, RevealAt::Start)?;
+    }
     Ok(page)
 }
 
@@ -585,11 +885,11 @@ fn apply(
     host: Host,
     effect: Effect,
 ) -> Result<(), tern_sdk::Error> {
-    let sf = page.id;
     if matches!(effect, Effect::Redraw | Effect::Top | Effect::Search) {
         page.render(session, app, host)?;
     }
-    if matches!(effect, Effect::Top | Effect::Search) {
+    let sf = page.id;
+    if matches!(effect, Effect::Top | Effect::Search) && page.chart.is_none() {
         if host.layout == Layout::Split
             && !matches!(app.screen, app::Screen::Graph(_))
             && !app.narrow()
@@ -609,7 +909,7 @@ fn apply(
         }
     }
     if matches!(effect, Effect::Search | Effect::Focus) {
-        session.focus(sf, Some(view::SEARCH))?;
+        session.focus(sf, Some(page.search()))?;
     }
     Ok(())
 }
@@ -687,9 +987,13 @@ mod tests {
 
     impl Bench {
         fn new(kinds: &str, app: App) -> Bench {
+            Bench::with(kinds, r#""scroll","styles","blobs""#, app)
+        }
+
+        fn with(kinds: &str, features: &str, app: App) -> Bench {
             let wire = Rc::new(RefCell::new(Wire::default()));
             let hello = format!(
-                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll","styles","blobs"],"credits":2,"cols":200}}"#
+                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":[{features}],"credits":2,"cols":200}}"#
             );
             let term = Host {
                 wire: Rc::clone(&wire),
@@ -697,11 +1001,12 @@ mod tests {
             };
             let mut options = Options::new();
             options.record = None;
-            let mut session = Session::with_terminal(term, options)
+            let mouse = Mouse::default();
+            let mut session = Session::with_terminal(Tap::new(term, mouse.clone()), options)
                 .expect("handshake")
                 .expect("a TSP host");
             let host = view::Host::of(session.caps());
-            let sf = open_surface(&mut session, &app, host).expect("surface");
+            let sf = open_surface(&mut session, &app, host, &mouse).expect("surface");
             let mut bench = Bench {
                 session,
                 wire,
@@ -714,6 +1019,28 @@ mod tests {
             bench
         }
 
+        // Mouse reports as the terminal writes them.
+        fn mouse(&mut self, reports: &str) -> Vec<String> {
+            let bytes = reports.replace('<', "\x1b[<").into_bytes();
+            self.wire.borrow_mut().input.push_back(bytes);
+            self.turn(None)
+        }
+
+        // A pixel of the window with this note's dot under it.
+        fn dot(&self, id: usize) -> (u32, u32) {
+            let plot = &self.sf.plots[self.sf.chart.as_ref().unwrap().drawn.unwrap()].1;
+            (0..WINDOW.1 as u32)
+                .step_by(3)
+                .flat_map(|y| (0..WINDOW.0 as u32).step_by(3).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    let act = Act::Press;
+                    let report = mouse::Report { act, x, y };
+                    let at = chart::share(&self.app, self.host, report, WINDOW);
+                    chart::hit(plot, self.app.camera, at) == Some(id)
+                })
+                .expect("a dot in view")
+        }
+
         // One pass of the run loop for an event of the host; the frames it sent.
         fn turn(&mut self, event: Option<&str>) -> Vec<String> {
             if let Some(event) = event {
@@ -724,9 +1051,12 @@ mod tests {
                 Some(Input::Msg(msg, _)) => self.app.update(msg),
                 Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
                 Some(Input::Event(event)) => self.sf.scrolled(&mut self.app, &event),
+                None => self.sf.pointed(&mut self.app, self.host, WINDOW),
                 _ => Effect::Nothing,
             };
-            self.app.camera = view::graph::settle(self.app.camera);
+            if !self.host.charted(&self.app) {
+                self.app.camera = view::graph::settle(self.app.camera);
+            }
             apply(
                 &mut self.session,
                 &mut self.sf,
@@ -833,6 +1163,63 @@ mod tests {
         app.map(Scope::Local);
         fs::remove_dir_all(&root).unwrap();
         Bench::new(kinds, app)
+    }
+
+    // Twice as fine as the page's own pixels, as on a dense screen.
+    const WINDOW: (f64, f64) = (3200., 1600.);
+
+    // The same two notes where the terminal's mouse moves the graph.
+    fn moused(name: &str, kinds: &str) -> Bench {
+        let mut app = charted(name, r#""el""#).app;
+        app.resize(200, Some(8.));
+        app.set_rows(50, Some(16.));
+        app.camera = Camera::HOME;
+        Bench::with(kinds, r#""scroll","styles","blobs","flow""#, app)
+    }
+
+    #[test]
+    fn the_wheel_zooms_the_native_graph_at_the_pointer_without_a_frame() {
+        let mut bench = moused("wheeled", r#""el","split","scroll""#);
+        let (x, y) = bench.dot(1);
+        let sent = bench.mouse(&format!("<64;{x};{y}M").repeat(5));
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(bench.app.camera.zoom > 1.1);
+        let (now_x, now_y) = bench.dot(1);
+        assert!(now_x.abs_diff(x) <= 9 && now_y.abs_diff(y) <= 9);
+        bench.mouse(&format!("<65;{x};{y}M").repeat(9));
+        assert_eq!(bench.app.camera, Camera::HOME);
+    }
+
+    #[test]
+    fn a_drag_moves_the_native_graph_with_the_pointer_and_a_click_opens_a_note() {
+        for kinds in [r#""el","split","scroll""#, r#""el""#] {
+            let mut bench = moused("dragged", kinds);
+            bench.mouse(&"<64;1600;800M".repeat(12));
+            let (x, y) = bench.dot(1);
+            let (to_x, to_y) = (x.abs_diff(60), y.abs_diff(40));
+            bench.mouse(&format!("<0;{x};{y}M<32;{to_x};{to_y}M"));
+            let (now_x, now_y) = bench.dot(1);
+            assert!(now_x.abs_diff(to_x) <= 9 && now_y.abs_diff(to_y) <= 9);
+            bench.mouse(&format!("<0;{to_x};{to_y}m"));
+            assert!(matches!(bench.app.screen, app::Screen::Graph(_)));
+            assert!(bench.sf.chart.is_some());
+
+            bench.mouse(&format!("<0;{now_x};{now_y}M<0;{now_x};{now_y}m"));
+            assert_eq!(bench.app.note.as_ref().unwrap().path, "trip.md");
+            assert!(bench.sf.chart.is_none());
+            assert!(bench.sf.mouse.turn(Tracking::Off).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_phone_keeps_the_scrolled_graph_upright_and_on_its_side() {
+        for (cols, rows) in [(48, 45), (105, 20)] {
+            let mut app = charted("phoned", r#""el""#).app;
+            app.resize(cols, Some(8.));
+            app.set_rows(rows, Some(16.));
+            let bench = Bench::with(r#""el""#, r#""scroll","styles","blobs","flow""#, app);
+            assert!(bench.sf.chart.is_none(), "{cols}x{rows}");
+        }
     }
 
     fn acted(id: &str, act: &str) -> String {

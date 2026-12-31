@@ -1,3 +1,4 @@
+pub mod chart;
 mod doc;
 pub mod graph;
 
@@ -6,7 +7,7 @@ pub use doc::STYLE as DOC_STYLE;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tern_sdk::Capabilities;
-use tern_sdk::ui::{self, Node, View};
+use tern_sdk::ui::{self, Node, View, html};
 use tern_sdk::wire::{feature, kind};
 
 use crate::app::{App, Find, Msg, Screen};
@@ -158,6 +159,9 @@ pub enum Layout {
     Row,
 }
 
+// A page lower than this is a phone on its side.
+const LOW_PX: f64 = 480.;
+
 #[derive(Clone, Copy)]
 pub struct Host {
     pub layout: Layout,
@@ -166,6 +170,10 @@ pub struct Host {
     graph: bool,
     // Says where a scrolled view rests.
     pub reports: bool,
+    // Can leave its grid alive under a page, and so report the mouse there.
+    pub charts: bool,
+    // Reports the mouse on its alternate screen only, so the terminal's graph shows there.
+    pub grids: bool,
 }
 
 impl Host {
@@ -180,7 +188,33 @@ impl Host {
             crumbs: caps.has_kind(kind::BREADCRUMB),
             graph: caps.has_feature(feature::STYLES) && caps.has_feature(feature::BLOBS),
             reports: caps.has_kind(kind::SCROLL),
+            charts: caps.has_feature(feature::STYLES)
+                && caps.has_feature(feature::BLOBS)
+                && caps.has_feature(feature::FLOW),
+            grids: false,
         }
+    }
+
+    // A finger's drag reaches a program as the wheel, so a phone keeps the scrolled view,
+    // on its side too.
+    fn moused(self, app: &App) -> bool {
+        let low = self.layout == Layout::Row && f64::from(app.rows) * app.cell_h < LOW_PX;
+        matches!(app.screen, Screen::Graph(_)) && !app.narrow() && !low
+    }
+
+    pub fn charted(self, app: &App) -> bool {
+        self.charts && self.moused(app)
+    }
+
+    pub fn gridded(self, app: &App) -> bool {
+        self.grids && !self.charts && self.moused(app)
+    }
+
+    pub fn chart(self, app: &App, plot: &graph::Plot, links: &[String], level: i32) -> View<Msg> {
+        let bars = [top(app, self).into(), dock(app, self)];
+        View::new()
+            .main(ui::col().child(html::div().key("stand").class("stand")))
+            .layer(chart::page(app, self, plot, links, level, bars))
     }
 
     // A note's links are elements that take a click; without them it cannot be read here.
