@@ -23,15 +23,12 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
 use tern_sdk::Key;
-use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Effect, Find, Msg, NoteLink, Screen};
-use crate::graph::Scope;
+use crate::app::{App, Effect, Find, Msg, Screen};
+use crate::graph::{Camera, Scope};
 use crate::search::TextHit;
 use crate::vault::Entry;
-use crate::view;
 
 const ACCENT: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
 const FOLDER: Style = Style::new().fg(Color::Cyan);
@@ -44,6 +41,8 @@ const CODE: Style = Style::new().fg(Color::Yellow);
 const ERROR: Style = Style::new().fg(Color::Red);
 
 const WHEEL: isize = 3;
+// Terminals send several of these per flick.
+const WHEEL_ZOOM: f32 = 1.1;
 const INDEX_POLL: Duration = Duration::from_millis(50);
 const CONTEXT_ROWS: usize = 2;
 
@@ -135,17 +134,20 @@ impl Row {
 enum Target {
     Rows,
     Graph(Scope),
-    Links,
     Doc,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Command {
     Send(Msg),
     Key(Key),
     Step(Target, isize),
-    Click(Target, usize),
-    Links,
+    Click(usize),
+    Pick(usize),
+    Grab(Position),
+    Drag(Position),
+    Drop,
+    Link(isize),
     Stop,
     Nothing,
 }
@@ -177,24 +179,24 @@ impl Cursor {
 struct Panes {
     list: Rect,
     note: Rect,
-    title: Rect,
     trail: Rect,
+    divider: Option<u16>,
 }
 
 struct Doc {
     width: u16,
-    lines: Vec<Line<'static>>,
-    starts: Vec<usize>,
+    text: markdown::Rendered,
 }
 
 impl Doc {
     fn row_of(&self, source: &str, line: usize) -> usize {
         let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
-        let through = self.starts.partition_point(|start| *start <= offset);
-        let Some(block) = through.checked_sub(1).map(|row| self.starts[row]) else {
+        let starts = &self.text.starts;
+        let through = starts.partition_point(|start| *start <= offset);
+        let Some(block) = through.checked_sub(1).map(|row| starts[row]) else {
             return 0;
         };
-        self.starts.partition_point(|start| *start < block)
+        starts.partition_point(|start| *start < block)
     }
 }
 
@@ -213,17 +215,27 @@ impl Reading {
     }
 }
 
+// A press on the graph: a click until it moves.
+struct Grab {
+    at: Position,
+    camera: Camera,
+    moved: bool,
+}
+
 struct Tui {
     app: App,
     typing: bool,
     rows: Vec<Row>,
     row: Cursor,
-    link: Cursor,
-    node: Cursor,
+    link: Option<usize>,
+    node: usize,
+    grab: Option<Grab>,
+    names: Vec<(Rect, usize)>,
     scroll: usize,
     reveal: Option<usize>,
     doc: Option<Doc>,
     panes: Panes,
+    crumbs: Vec<draw::Crumb>,
 }
 
 impl Tui {
@@ -233,12 +245,15 @@ impl Tui {
             app,
             typing: false,
             row: Cursor::default(),
-            link: Cursor::default(),
-            node: Cursor::default(),
+            link: None,
+            node: 0,
+            grab: None,
+            names: Vec::new(),
             scroll: 0,
             reveal: None,
             doc: None,
             panes: Panes::default(),
+            crumbs: Vec::new(),
         };
         tui.row.at = tui.first_row("");
         tui
@@ -262,7 +277,6 @@ impl Tui {
             _ if self.typing => Target::Rows,
             Screen::List => Target::Rows,
             Screen::Graph(scope) => Target::Graph(scope),
-            Screen::Note if self.app.links_open => Target::Links,
             Screen::Note => Target::Doc,
         }
     }
@@ -278,6 +292,19 @@ impl Tui {
             return Command::Nothing;
         }
         let target = self.target();
+        if let Target::Graph(scope) = target
+            && let Some(toward) = direction(key.code)
+        {
+            return self.node_toward(scope, toward);
+        }
+        if let Target::Graph(scope) = target {
+            match key.code {
+                KeyCode::Char('+' | '=') => return self.zoom_picked(scope, Camera::STEP),
+                KeyCode::Char('-' | '_') => return self.zoom_picked(scope, 1. / Camera::STEP),
+                KeyCode::Char('0') => return Command::Send(Msg::Look(Camera::HOME)),
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Up => Command::Step(target, -1),
             KeyCode::Down => Command::Step(target, 1),
@@ -320,14 +347,11 @@ impl Tui {
                     Msg::Graph(Scope::Local)
                 })
             }
-            KeyCode::Left if matches!(target, Target::Graph(_)) => Command::Step(target, -1),
-            KeyCode::Right if matches!(target, Target::Graph(_)) => Command::Step(target, 1),
-            KeyCode::Right => self.open(target),
+            KeyCode::Char('l') | KeyCode::Right if target == Target::Doc => Command::Link(1),
+            KeyCode::Char('L') if target == Target::Doc => Command::Link(-1),
+            KeyCode::Char('l') | KeyCode::Right => self.open(target),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
-                match target {
-                    Target::Links => Command::Send(Msg::ToggleLinks),
-                    Target::Rows | Target::Doc | Target::Graph(_) => Command::Send(Msg::Back),
-                }
+                Command::Send(Msg::Back)
             }
             KeyCode::Tab => match target {
                 Target::Graph(Scope::Local) => Command::Send(Msg::Graph(Scope::All)),
@@ -336,13 +360,12 @@ impl Tui {
                 }
                 Target::Graph(_) => Command::Nothing,
                 Target::Rows => Command::Send(Msg::Note),
-                Target::Links | Target::Doc => Command::Send(Msg::Files),
+                Target::Doc => Command::Send(Msg::Files),
             },
             KeyCode::Char('q') => Command::Send(Msg::Quit),
             _ if matches!(target, Target::Graph(_)) => Command::Nothing,
             KeyCode::Char('/') => Command::Send(Msg::Find(Find::Names)),
             KeyCode::Char('?') => Command::Send(Msg::Find(Find::Text)),
-            KeyCode::Char('l') if self.linked().is_some() => Command::Links,
             KeyCode::Char('b') if self.sidebar() => Command::Send(Msg::ToggleList),
             _ => Command::Nothing,
         }
@@ -380,6 +403,13 @@ impl Tui {
 
     fn pointer(&self, mouse: &MouseEvent) -> Command {
         let at = Position::new(mouse.column, mouse.row);
+        if self.grab.is_some() {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => return Command::Drag(at),
+                MouseEventKind::Up(MouseButton::Left) => return Command::Drop,
+                _ => {}
+            }
+        }
         if self.panes.trail.contains(at) {
             return match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => self.crumb(at.x),
@@ -392,27 +422,24 @@ impl Tui {
             return Command::Nothing;
         } else if let Screen::Graph(scope) = self.app.screen {
             (Target::Graph(scope), self.panes.note)
-        } else if self.app.links_open {
-            (Target::Links, self.panes.note)
         } else {
             (Target::Doc, self.panes.note)
         };
         match (mouse.kind, target) {
+            (MouseEventKind::ScrollUp, Target::Graph(scope)) => self.zoom_at(scope, WHEEL_ZOOM, at),
+            (MouseEventKind::ScrollDown, Target::Graph(scope)) => {
+                self.zoom_at(scope, 1. / WHEEL_ZOOM, at)
+            }
             (MouseEventKind::ScrollUp, _) => Command::Step(target, -WHEEL),
             (MouseEventKind::ScrollDown, _) => Command::Step(target, WHEEL),
-            (MouseEventKind::Down(MouseButton::Left), Target::Graph(scope)) => {
-                self.node_at(scope, at)
+            (MouseEventKind::Down(MouseButton::Left), Target::Graph(_)) => Command::Grab(at),
+            (MouseEventKind::Down(MouseButton::Left), Target::Doc) => {
+                Command::Send(self.link_at(at).unwrap_or(Msg::Note))
             }
-            (MouseEventKind::Down(MouseButton::Left), Target::Doc) => Command::Send(Msg::Note),
-            (MouseEventKind::Down(MouseButton::Left), _) => {
-                let (cursor, len) = self.list(target);
-                let height = match target {
-                    Target::Rows => self.row_height(),
-                    _ => 1,
-                };
-                let index = cursor.top + usize::from((at.y - area.y) / height);
-                if index < len {
-                    Command::Click(target, index)
+            (MouseEventKind::Down(MouseButton::Left), Target::Rows) => {
+                let index = self.row.top + usize::from((at.y - area.y) / self.row_height());
+                if index < self.rows.len() {
+                    Command::Click(index)
                 } else {
                     Command::Nothing
                 }
@@ -421,18 +448,68 @@ impl Tui {
         }
     }
 
-    // A click on a folder of the trail opens it; the last one is already open.
+    // A click on a folder of the trail opens it.
     fn crumb(&self, column: u16) -> Command {
-        let steps = view::trail(&self.app);
-        let mut start = usize::from(self.panes.trail.x);
-        for step in &steps[..steps.len() - 1] {
-            let end = start + step.label.width();
-            if (start..end).contains(&usize::from(column)) {
-                return Command::Send(Msg::OpenDir(step.path.clone()));
-            }
-            start = end + view::TRAIL_SEP.width();
+        self.crumbs
+            .iter()
+            .find(|crumb| crumb.columns.contains(&column))
+            .filter(|crumb| self.app.screen != Screen::List || crumb.dir != self.app.dir)
+            .map_or(Command::Nothing, |crumb| {
+                Command::Send(Msg::OpenDir(crumb.dir.clone()))
+            })
+    }
+
+    // The links to notes in the order they are read, each with its first row.
+    fn links(&self) -> impl DoubleEndedIterator<Item = (usize, usize)> + '_ {
+        let spots = self.doc.iter().flat_map(|doc| &doc.text.spots);
+        let mut last = None;
+        let firsts: Vec<_> = spots
+            .filter(|spot| last.replace(spot.link) != Some(spot.link))
+            .map(|spot| (spot.link, spot.row))
+            .collect();
+        firsts.into_iter()
+    }
+
+    fn link_at(&self, at: Position) -> Option<Msg> {
+        let area = self.panes.note;
+        let row = self.scroll + usize::from(at.y - area.y);
+        let column = at.x - area.x;
+        let spots = &self.doc.as_ref()?.text.spots;
+        let spot = spots
+            .iter()
+            .find(|spot| spot.row == row && spot.columns.contains(&column))?;
+        self.follow(spot.link)
+    }
+
+    fn follow(&self, link: usize) -> Option<Msg> {
+        let path = self.app.note.as_ref()?.links.get(link)?.path.clone();
+        path.map(Msg::OpenNote)
+    }
+
+    // Moves to the next link from the chosen one, or from what is on the screen.
+    fn choose(&mut self, by: isize) {
+        let height = usize::from(self.panes.note.height);
+        let screen = self.scroll..self.scroll + height;
+        let here = self
+            .links()
+            .position(|(link, row)| Some(link) == self.link && screen.contains(&row));
+        let next = match here {
+            Some(at) => self.links().nth(at.saturating_add_signed(by)),
+            None if by > 0 => self
+                .links()
+                .find(|(_, row)| *row >= screen.start)
+                .or_else(|| self.links().next_back()),
+            None => self
+                .links()
+                .rev()
+                .find(|(_, row)| *row < screen.end)
+                .or_else(|| self.links().next()),
+        };
+        let Some((link, row)) = next else { return };
+        self.link = Some(link);
+        if !screen.contains(&row) {
+            self.scroll = row.saturating_sub(height / 2);
         }
-        Command::Nothing
     }
 
     fn open(&self, target: Target) -> Command {
@@ -442,36 +519,17 @@ impl Tui {
                 .app
                 .map(scope)
                 .nodes
-                .get(self.node.at)
+                .get(self.node)
                 .map(|n| Msg::OpenNode(n.id)),
-            Target::Links => self
-                .linked()
-                .and_then(|links| links.get(self.link.at))
-                .and_then(|link| link.path.clone())
-                .map(Msg::OpenNote),
-            Target::Doc => None,
+            Target::Doc => self.link.and_then(|link| self.follow(link)),
         };
         msg.map_or(Command::Nothing, Command::Send)
-    }
-
-    fn linked(&self) -> Option<&[NoteLink]> {
-        let note = self.app.note.as_ref()?;
-        note.error.is_none().then_some(note.links.as_slice())
-    }
-
-    fn list(&self, target: Target) -> (Cursor, usize) {
-        match target {
-            Target::Rows => (self.row, self.rows.len()),
-            Target::Graph(scope) => (self.node, self.app.map(scope).nodes.len()),
-            Target::Links => (self.link, self.linked().map_or(0, <[_]>::len)),
-            Target::Doc => (Cursor::default(), 0),
-        }
     }
 
     fn page(&self, target: Target) -> isize {
         let rows = match target {
             Target::Rows => self.panes.list.height / self.row_height(),
-            Target::Links | Target::Doc | Target::Graph(_) => self.panes.note.height,
+            Target::Doc | Target::Graph(_) => self.panes.note.height,
         };
         usize::from(rows).saturating_sub(1).max(1).cast_signed()
     }
@@ -479,11 +537,13 @@ impl Tui {
     fn apply(&mut self, command: Command) -> ControlFlow<()> {
         match command {
             Command::Send(msg) => {
+                self.grab = None;
                 if self.typing && !matches!(msg, Msg::FocusSearch | Msg::Find(_)) {
                     self.stop_typing()?;
                 }
                 if let Msg::Graph(scope) = msg {
-                    self.node.at = match scope {
+                    self.names.clear();
+                    self.node = match scope {
                         Scope::All => self.app.current_id().unwrap_or(0),
                         Scope::Local => 0,
                     };
@@ -497,35 +557,60 @@ impl Tui {
             }
             Command::Key(key) => self.update(|app| app.key(&key)),
             Command::Step(target, by) => {
-                let (_, len) = self.list(target);
                 match target {
-                    Target::Rows => self.row.step(by, len),
-                    Target::Links => self.link.step(by, len),
-                    Target::Graph(_) => self.node.step(by, len),
+                    Target::Rows => self.row.step(by, self.rows.len()),
+                    Target::Graph(_) => {}
                     Target::Doc => self.scroll = self.scroll.saturating_add_signed(by),
                 }
                 ControlFlow::Continue(())
             }
-            Command::Click(target, index) => {
-                match target {
-                    Target::Rows => self.row.at = index,
-                    Target::Links => self.link.at = index,
-                    Target::Graph(_) => self.node.at = index,
-                    Target::Doc => {}
-                }
-                self.apply(self.open(target))
+            Command::Click(index) => {
+                self.row.at = index;
+                self.apply(self.open(Target::Rows))
             }
-            Command::Links => {
-                let away = self.app.screen == Screen::List;
-                self.update(|app| app.update(Msg::Note))?;
-                if away && self.app.links_open {
-                    return ControlFlow::Continue(());
+            Command::Pick(node) => {
+                self.node = node;
+                match self.app.screen {
+                    Screen::Graph(scope) => self.look(self.following(scope)),
+                    _ => ControlFlow::Continue(()),
                 }
-                self.update(|app| app.update(Msg::ToggleLinks))
+            }
+            Command::Grab(at) => {
+                self.grab = Some(Grab {
+                    at,
+                    camera: self.app.camera,
+                    moved: false,
+                });
+                ControlFlow::Continue(())
+            }
+            Command::Drag(to) => {
+                let (Some(grab), Screen::Graph(scope)) = (&mut self.grab, self.app.screen) else {
+                    return ControlFlow::Continue(());
+                };
+                grab.moved |= to != grab.at;
+                let (camera, from) = (grab.camera, grab.at);
+                match self.dragged(scope, camera, from, to) {
+                    Some(camera) => self.look(camera),
+                    None => ControlFlow::Continue(()),
+                }
+            }
+            Command::Drop => match (self.grab.take(), self.app.screen) {
+                (Some(grab), Screen::Graph(scope)) if !grab.moved => {
+                    self.apply(self.node_at(scope, grab.at))
+                }
+                _ => ControlFlow::Continue(()),
+            },
+            Command::Link(by) => {
+                self.choose(by);
+                ControlFlow::Continue(())
             }
             Command::Stop => self.stop_typing(),
             Command::Nothing => ControlFlow::Continue(()),
         }
+    }
+
+    fn look(&mut self, camera: Camera) -> ControlFlow<()> {
+        self.update(|app| app.update(Msg::Look(camera)))
     }
 
     fn stop_typing(&mut self) -> ControlFlow<()> {
@@ -554,7 +639,7 @@ impl Tui {
         self.doc = None;
         if *reading != Reading::of(&self.app) {
             self.scroll = 0;
-            self.link = Cursor::default();
+            self.link = None;
         }
         let rows = rows(&self.app);
         if rows != self.rows {
@@ -604,6 +689,16 @@ fn rows(app: &App) -> Vec<Row> {
             Entry::Note(path) => Row::Note(path),
         });
     up.into_iter().chain(children).collect()
+}
+
+fn direction(code: KeyCode) -> Option<(f32, f32)> {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => Some((0., -1.)),
+        KeyCode::Down | KeyCode::Char('j') => Some((0., 1.)),
+        KeyCode::Left | KeyCode::Char('h') => Some((-1., 0.)),
+        KeyCode::Right | KeyCode::Char('l') => Some((1., 0.)),
+        _ => None,
+    }
 }
 
 fn typed(ch: char) -> Key {

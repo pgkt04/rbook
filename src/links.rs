@@ -10,17 +10,6 @@ pub struct Link {
     pub wiki: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rewritten {
-    pub source: String,
-    pub marks: Vec<String>,
-}
-
-struct Hit {
-    wiki_span: Option<Range<usize>>,
-    link: Link,
-}
-
 pub fn body(src: &str) -> &str {
     let text = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut lines = text.split_inclusive('\n');
@@ -43,8 +32,7 @@ pub fn body(src: &str) -> &str {
 
 pub fn scan(src: &str) -> Vec<Link> {
     let mut links: Vec<Link> = Vec::new();
-    for hit in hits(src) {
-        let link = hit.link;
+    for (_, link) in find(src) {
         if !links
             .iter()
             .any(|seen| seen.target == link.target && seen.heading == link.heading)
@@ -70,27 +58,8 @@ pub fn resolve(vault: &Vault, from: &str, target: &str) -> Option<String> {
     }
 }
 
-pub fn rewrite(src: &str) -> Rewritten {
-    let mut source = String::with_capacity(src.len());
-    let mut marks: Vec<String> = Vec::new();
-    let mut copied = 0;
-    for hit in hits(src) {
-        let Some(span) = hit.wiki_span else {
-            continue;
-        };
-        let mark = format!("[[{}]]", hit.link.label);
-        source.push_str(&src[copied..span.start]);
-        source.push_str(&mark);
-        copied = span.end;
-        if !marks.contains(&mark) {
-            marks.push(mark);
-        }
-    }
-    source.push_str(&src[copied..]);
-    Rewritten { source, marks }
-}
-
-fn hits(src: &str) -> Vec<Hit> {
+// Every link to a note and where it stands, in order.
+pub fn find(src: &str) -> Vec<(Range<usize>, Link)> {
     let mut out = Vec::new();
     for block in text_blocks(src) {
         scan_inline(src, block, &mut out);
@@ -182,7 +151,7 @@ fn closes_fence(line: &str, open: Fence) -> bool {
     matches!(fence_run(line), Some((ch, len, rest)) if ch == open.ch && len >= open.len && rest.trim().is_empty())
 }
 
-fn scan_inline(src: &str, block: Range<usize>, out: &mut Vec<Hit>) {
+fn scan_inline(src: &str, block: Range<usize>, out: &mut Vec<(Range<usize>, Link)>) {
     let bytes = src.as_bytes();
     let end = block.end;
     let mut i = block.start;
@@ -201,10 +170,7 @@ fn scan_inline(src: &str, block: Range<usize>, out: &mut Vec<Hit>) {
             }
             b'[' if src[i..end].starts_with("[[") => match wikilink(src, i, end) {
                 Some((next, link)) => {
-                    out.push(Hit {
-                        wiki_span: Some(i..next),
-                        link,
-                    });
+                    out.push((i..next, link));
                     next
                 }
                 None => i + 1,
@@ -212,10 +178,7 @@ fn scan_inline(src: &str, block: Range<usize>, out: &mut Vec<Hit>) {
             b'[' => match markdown_link(src, i, end) {
                 Some((next, link)) => {
                     if let Some(link) = link {
-                        out.push(Hit {
-                            wiki_span: None,
-                            link,
-                        });
+                        out.push((i..next, link));
                     }
                     next
                 }
@@ -759,40 +722,19 @@ Inline code `[[ignored-inline]]` stays.
     }
 
     #[test]
-    fn rewrite_replaces_wikilinks_with_labels() {
-        let out = rewrite(ALPHA);
-        assert!(out.source.contains("| wiki | [[in a table]] |"));
-        assert!(
-            out.source.contains(
-                "Links: [[beta]], [[Gamma alias]], [[beta#Second]], [[three]], [[nope]]."
-            )
-        );
-        assert!(out.source.contains("[gamma section](sub/gamma.md#Details)"));
-        assert!(out.source.contains("```\n[[ignored-in-fence]]\n```\n"));
-        assert!(out.source.contains("`[[ignored-inline]]`"));
-        assert!(!out.source.contains("[[beta|"));
-        assert_eq!(
-            out.marks,
-            [
-                "[[beta]]",
-                "[[Gamma alias]]",
-                "[[beta#Second]]",
-                "[[three]]",
-                "[[nope]]",
-                "[[in a table]]",
-            ]
-        );
-    }
-
-    #[test]
-    fn rewrite_keeps_code_byte_for_byte() {
-        let src = "a [[x|y]] b\n\n~~~\n[[x|y]]\n~~~\n``[[x|y]] ` ``\n[[x]] [[x|y]]";
-        let out = rewrite(src);
-        assert_eq!(
-            out.source,
-            "a [[y]] b\n\n~~~\n[[x|y]]\n~~~\n``[[x|y]] ` ``\n[[x]] [[y]]"
-        );
-        assert_eq!(out.marks, ["[[y]]", "[[x]]"]);
+    fn find_reports_every_link_where_it_stands() {
+        let src = "a [[x|y]] b\n\n~~~\n[[x|y]]\n~~~\n``[[x|y]] ` ``\n[[x]] [z](x.md#h) [[x|y]]";
+        let found: Vec<_> = find(src)
+            .into_iter()
+            .map(|(span, link)| (src[span].to_owned(), link.label))
+            .collect();
+        let expected = [
+            ("[[x|y]]", "y"),
+            ("[[x]]", "x"),
+            ("[z](x.md#h)", "z"),
+            ("[[x|y]]", "y"),
+        ];
+        assert_eq!(found, expected.map(|(at, label)| (at.into(), label.into())));
     }
 
     #[test]
@@ -805,14 +747,6 @@ Inline code `[[ignored-inline]]` stays.
         ];
         for src in sources {
             assert_eq!(scan(src), vec![], "source: {src:?}");
-            assert_eq!(
-                rewrite(src),
-                Rewritten {
-                    source: src.to_string(),
-                    marks: vec![]
-                },
-                "source: {src:?}"
-            );
         }
     }
 
@@ -820,13 +754,6 @@ Inline code `[[ignored-inline]]` stays.
     fn quote_and_list_fence_lines_do_not_close_a_top_level_fence() {
         let src = "```\n> ```\n[[x|y]]\n- ```\n[[x|y]]\n```\n";
         assert_eq!(scan(src), vec![]);
-        assert_eq!(
-            rewrite(src),
-            Rewritten {
-                source: src.to_string(),
-                marks: vec![]
-            }
-        );
     }
 
     #[test]
@@ -840,35 +767,16 @@ Inline code `[[ignored-inline]]` stays.
     fn bracketed_text_is_not_a_wikilink() {
         let src = "m = [[1,2],[3,4]] and [[a [b]]";
         assert_eq!(scan(src), vec![]);
-        assert_eq!(rewrite(src).source, src);
     }
 
     #[test]
     fn extra_pipes_never_reach_the_label() {
         assert_eq!(scan("[[a|b|c]]"), vec![wiki("a", None, "b/c")]);
-        let out = rewrite("| x | [[a|b|c]] |");
-        assert_eq!(out.source, "| x | [[b/c]] |");
-        assert_eq!(out.marks, ["[[b/c]]"]);
     }
 
     #[test]
     fn embeds_are_skipped() {
         let src = "![[img.png]] ![[note|alias]] [[beta]]";
         assert_eq!(scan(src), vec![wiki("beta", None, "beta")]);
-        let out = rewrite(src);
-        assert_eq!(out.source, src);
-        assert_eq!(out.marks, ["[[beta]]"]);
-    }
-
-    #[test]
-    fn rewrite_without_wikilinks_is_identity() {
-        let src = "# T\n\n[a](b.md) `[[c]]` text\n";
-        assert_eq!(
-            rewrite(src),
-            Rewritten {
-                source: src.to_string(),
-                marks: vec![]
-            }
-        );
     }
 }

@@ -1,137 +1,521 @@
 use std::fmt::Write;
 
 use tern_sdk::ui::{self, Node, html};
+use tern_sdk::{Event, Key};
 use unicode_width::UnicodeWidthStr;
 
-use super::{App, Msg, muted, stem};
-use crate::graph::Scope;
+use super::{App, Host, Layout, Msg, muted, stem};
+use crate::graph::{Camera, Scope, Sheet, Side};
 
-// A shared coordinate palette keeps note names out of CSS and lets both
-// renderers resize edges and their endpoints together.
-const STEPS: u16 = 256;
+// A sheet reaches the host at once, but a frame waits its turn. So a note's place is
+// made of classes that never change, a coarse and a fine step each way.
+const STEPS: u16 = 128;
+const GRID: u16 = STEPS * STEPS;
 
-pub fn stylesheet() -> String {
+pub const MIDDLE: (f32, f32) = (0.5, 0.5);
+// The highest power of `Camera::STEP` drawn.
+const TOP: i32 = 5;
+// How far apart the places a double click can zoom in at are, unless that makes too many.
+const CELL: f32 = 150.;
+const CELLS: f32 = 600.;
+
+fn level(camera: Camera) -> i32 {
+    let level = camera.zoom.log(Camera::STEP).round() as i32;
+    level.min(TOP)
+}
+
+// Zooms in whole steps only, so there are few drawings to make and keep.
+pub fn settle(camera: Camera) -> Camera {
+    camera.zoom_to(Camera::STEP.powi(level(camera)), MIDDLE)
+}
+
+// Where the host says the plane rests, unless it was scrolled at another zoom.
+pub fn seen(camera: Camera, event: &Event) -> Option<Camera> {
+    if event.name() != "scroll" {
+        return None;
+    }
+    let value = event.raw().get("value")?;
+    let at = |name| value.get(name)?.as_f64();
+    let side = |of, name| value.get(of)?.get(name)?.as_f64().filter(|side| *side > 0.);
+    let (width, height) = (side("view", "w")?, side("view", "h")?);
+    let (across, down) = (side("content", "w")?, side("content", "h")?);
+    let same = (across / width / f64::from(camera.zoom) - 1.).abs() < 0.05;
+    same.then_some(camera.look_at(
+        ((at("left")? + width / 2.) / across) as f32,
+        ((at("top")? + height / 2.) / down) as f32,
+    ))
+}
+
+pub fn extent(event: &Event) -> (f64, f64) {
+    let view = event.raw().get("value").and_then(|value| value.get("view"));
+    let side = |name| view?.get(name)?.as_f64();
+    (side("w").unwrap_or(0.), side("h").unwrap_or(0.))
+}
+
+const SIDES: [&str; 4] = ["up", "down", "left", "right"];
+
+// The node just past the edge of the view that an arrow key points at.
+pub fn beyond(scope: Scope, key: &Key) -> Option<String> {
+    let side = SIDES.into_iter().find(|side| key.name == *side)?;
+    key.typed()
+        .is_none()
+        .then(|| node(scope, &format!("frame.{side}")))
+}
+
+fn key(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Local => "local",
+        Scope::All => "all",
+    }
+}
+
+pub fn node(scope: Scope, name: &str) -> String {
+    format!("main.{}.view.plane.{name}", key(scope))
+}
+
+pub fn stylesheet(host: Host) -> String {
     let mut css = String::from(include_str!("graph.css"));
     for i in 0..=STEPS {
-        let extent = f32::from(i) * 100. / f32::from(STEPS);
-        for (class, property) in [('x', "left"), ('y', "top"), ('w', "width"), ('h', "height")] {
-            write!(css, ".{class}{i}{{{property}:{extent:.2}%}}").unwrap();
+        for name in ["x", "u", "y", "v"] {
+            write!(css, ".{name}{i}{{--{name}:{i}}}").unwrap();
         }
     }
-    for i in 0..=12 {
-        write!(css, ".d{i}{{--diameter:{}px}}", 6 + i).unwrap();
+    for half in 2..=26 {
+        write!(css, ".d{half}{{width:{half}px;height:{half}px}}").unwrap();
+    }
+    for level in 0..=TOP {
+        let zoom = Camera::STEP.powi(level);
+        if host.reports {
+            write!(css, ".z{level}{{--zoom:{zoom}}}").unwrap();
+        } else {
+            // rsttyd makes a changed node anew, and a new view would forget where it was.
+            // So a mark beside it has the zoom. An animation of another name starts at
+            // every zoom, to hold the middle only until the plane has grown.
+            write!(
+                css,
+                ".net:has(> .z{level}){{--zoom:{zoom}}}\
+                 @keyframes hold{level}{{from,to{{scroll-snap-type:both mandatory}}}}\
+                 .net:has(> .z{level}:not(.jump)) > .view{{animation:hold{level} 340ms}}"
+            )
+            .unwrap();
+        }
     }
     css
 }
 
-pub fn body(app: &App, scope: Scope) -> [Node<Msg>; 2] {
-    let map = app.map(scope);
-    let current = app.current_id();
-    let near = current.map_or(&[][..], |id| app.graph().neighbors(id));
-    let controls = ui::row()
+const TINTS: [&str; 8] = [
+    "#5b9dff", "#f0954a", "#46c08a", "#b283f5", "#ec6fa3", "#36b6c6", "#d6ae3c", "#e5695e",
+];
+// Tern draws an SVG without a theme color twice, to find what ground it reads on.
+const PLAIN: &str = "var(--muted, #8c97aa)";
+
+// The links are drawn under the notes. The drawing stretches with the plane, but its
+// lines keep their width. As the zoom grows a crowd fades behind the open note's own
+// links. rsttyd shows a new drawing late, so there the own links are a second one and
+// the sheet fades the first; Tern does not show a second one.
+pub struct Plot {
+    pub scope: Scope,
+    pub links: Vec<String>,
+    dots: Vec<Dot>,
+    size: (f32, f32),
+}
+
+struct Dot {
+    id: usize,
+    class: String,
+}
+
+impl Plot {
+    pub fn new(app: &App, host: Host, scope: Scope) -> Plot {
+        let map = app.map(scope);
+        let graph = app.graph();
+        let current = app.current_id();
+        let is_current = |i: usize| Some(map.nodes[i].id) == current;
+        let near = current.map_or(&[][..], |id| graph.neighbors(id));
+        let zoom = app.camera.zoom;
+        let view = size(app, host, scope);
+        let size = (view.0 * zoom, view.1 * zoom);
+        let count = map.nodes.len();
+        let crowd = ((view.0 * view.1 / count.max(1) as f32).sqrt() / 48.).clamp(0.55, 1.);
+        // Dots grow far less than the plane, or they would leave no room for names.
+        let crowd = (crowd * zoom.powf(0.2)).min(1.);
+        let (side, end) = if app.narrow() { (22., 26.) } else { (56., 30.) };
+        let long = if count > 60 { 110. } else { 185. };
+        let fitted: Vec<_> = map
+            .fit(view.0 - 2. * side, view.1 - 2. * end, long)
+            .into_iter()
+            .map(|(x, y)| (snap(x + side, view.0), snap(y + end, view.1)))
+            .collect();
+        let spots: Vec<_> = fitted.iter().map(|(x, y)| (x * zoom, y * zoom)).collect();
+        let radii: Vec<_> = map
+            .nodes
+            .iter()
+            .map(|n| match n.degree {
+                0 => 2. * crowd,
+                degree => ((2.4 + 1.7 * (degree as f32).sqrt()) * crowd).min(13.),
+            })
+            .map(|r| (2. * r).round().max(2.) / 2.)
+            .collect();
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| {
+            let node = &map.nodes[i];
+            let away = !is_current(i) && near.binary_search(&node.id).is_err();
+            (!is_current(i), away, std::cmp::Reverse(node.degree), i)
+        });
+        if count > 60 {
+            order.retain(|&i| is_current(i) || (map.nodes[i].degree + 1) as f32 * zoom > 3.);
+            order.truncate((size.0 * size.1 / 14_000.) as usize);
+        }
+        let sheet = Sheet {
+            size,
+            spots: &spots,
+            radii: &radii,
+            solid: 4.5,
+            line: 17.,
+            gap: (6., 3.),
+        };
+        let name = |i: usize| stem(&app.vault.notes()[map.nodes[i].id]);
+        let mut named = vec![None; count];
+        for label in sheet.label(map, order, |i| (name(i).width() as f32 * 6.7).min(180.)) {
+            named[label.node] = Some(label.side);
+        }
+        if let Some(here) = (0..count).find(|&i| is_current(i)) {
+            named[here].get_or_insert(Side::Above);
+        }
+        let mut dots = Vec::with_capacity(count);
+        for (i, node) in map.nodes.iter().enumerate() {
+            let (x, y) = (step(spots[i].0, size.0), step(spots[i].1, size.1));
+            let mut class = format!("dot {} d{}", place(x, y), 2. * radii[i]);
+            if let Some(tint) = graph.tint(node.id) {
+                write!(class, " t{tint}").unwrap();
+            }
+            if is_current(i) {
+                class.push_str(" here");
+            } else if radii[i] > 7. {
+                class.push_str(" hub");
+            }
+            if named[i].is_some() {
+                class.push_str(" named");
+            }
+            class.push_str(match named[i] {
+                Some(Side::Above) => " above",
+                Some(Side::Left) => " left",
+                Some(Side::Right) => " right",
+                Some(Side::Below) => " below",
+                None if spots[i].0 < size.0 / 2. => " right",
+                None => " left",
+            });
+            dots.push(Dot { id: node.id, class });
+        }
+        let tints: Vec<_> = map.nodes.iter().map(|n| graph.tint(n.id)).collect();
+        let lit = |a, b| scope == Scope::All && (is_current(a) || is_current(b));
+        let fade = if count > 60 { 0.1 + 0.9 / zoom } else { 1. };
+        let fade = host.reports.then_some(fade);
+        Plot {
+            scope,
+            links: links(&map.edges, &fitted, view, &tints, lit, fade),
+            dots,
+            size: view,
+        }
+    }
+}
+
+fn place(x: u16, y: u16) -> String {
+    format!(
+        "x{} u{} y{} v{}",
+        x / STEPS,
+        x % STEPS,
+        y / STEPS,
+        y % STEPS
+    )
+}
+
+fn step(at: f32, full: f32) -> u16 {
+    (at / full * f32::from(GRID)).round() as u16
+}
+
+// The links must end where the grid puts the notes.
+fn snap(at: f32, full: f32) -> f32 {
+    f32::from(step(at, full)) * full / f32::from(GRID)
+}
+
+// The folders of the notes in a map, with their tints.
+fn legend(app: &App, scope: Scope) -> impl Iterator<Item = (usize, &str)> {
+    let (graph, map) = (app.graph(), app.map(scope));
+    let folders = graph.folders().iter().map(String::as_str).enumerate();
+    folders.filter(move |(tint, _)| map.nodes.iter().any(|n| graph.tint(n.id) == Some(*tint)))
+}
+
+fn legend_lines(app: &App, scope: Scope, room: f64) -> f64 {
+    let (mut lines, mut used) = (0., room);
+    for (_, folder) in legend(app, scope) {
+        let wide = folder.width() as f64 * 6.7 + 21.;
+        if used + wide > room {
+            (lines, used) = (lines + 1., 0.);
+        }
+        used += wide;
+    }
+    lines
+}
+
+// The room between the head and the dock. The drawing stretches over the
+// little this is off by.
+fn size(app: &App, host: Host, scope: Scope) -> (f32, f32) {
+    let widest = match host.layout {
+        Layout::Split => f64::INFINITY,
+        Layout::Row => 880.,
+    };
+    let width = (f64::from(app.cols) * app.cell_w - 24.).min(widest);
+    let taken = if app.narrow() {
+        208. + 25. * legend_lines(app, scope, width)
+    } else {
+        170.
+    };
+    let height = f64::from(app.rows) * app.cell_h - taken;
+    (width.max(240.) as f32, height.max(200.) as f32)
+}
+
+fn links(
+    edges: &[(usize, usize)],
+    spots: &[(f32, f32)],
+    (width, height): (f32, f32),
+    tints: &[Option<usize>],
+    lit: impl Fn(usize, usize) -> bool,
+    fade: Option<f32>,
+) -> Vec<String> {
+    let between = TINTS.len();
+    let mut paths = vec![String::new(); TINTS.len() + 1];
+    let mut bright = vec![String::new(); TINTS.len() + 1];
+    for &(a, b) in edges {
+        let shared = tints[a].filter(|_| tints[a] == tints[b]);
+        let tint = shared.or(tints[a]).or(tints[b]);
+        let path = if lit(a, b) {
+            &mut bright[tint.unwrap_or(between)]
+        } else {
+            &mut paths[shared.unwrap_or(between)]
+        };
+        let (from, to) = (spots[a], spots[b]);
+        write!(path, "M{:.2} {:.2}L{:.2} {:.2}", from.0, from.1, to.0, to.1).unwrap();
+    }
+    let few = edges.len() < 60;
+    let drawing = |layers: &[(&[String], f32, f32)]| {
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
+             viewBox=\"0 0 {width} {height}\" preserveAspectRatio=\"none\" fill=\"none\" \
+             stroke=\"{PLAIN}\">"
+        );
+        for (paths, line, opacity) in layers {
+            for (tint, path) in paths
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, p)| !p.is_empty())
+            {
+                let color = TINTS.get(tint).unwrap_or(&PLAIN);
+                write!(
+                    svg,
+                    "<path d=\"{path}\" stroke=\"{color}\" stroke-width=\"{line}\" \
+                     stroke-opacity=\"{opacity}\" vector-effect=\"non-scaling-stroke\"/>"
+                )
+                .unwrap();
+            }
+        }
+        svg.push_str("</svg>");
+        svg
+    };
+    let opacity = if few { 0.6 } else { 0.38 } * fade.unwrap_or(1.);
+    let passing = (&paths[..], 1.1, opacity);
+    let own = (&bright[..], 1.5, 0.8);
+    if fade.is_some() {
+        vec![drawing(&[passing, own])]
+    } else if bright.iter().all(String::is_empty) {
+        vec![drawing(&[passing])]
+    } else {
+        vec![drawing(&[passing]), drawing(&[own])]
+    }
+}
+
+// Where the program last put the view: the host is shown the eye, which is as large as
+// the view, to scroll there. Only a jump there may leave the middle.
+#[derive(Clone, Copy)]
+pub struct Aim {
+    pub camera: Camera,
+    pub jump: bool,
+}
+
+pub fn body(app: &App, host: Host, plot: &Plot, links: &[String], aim: Aim) -> [Node<Msg>; 2] {
+    let map = app.map(plot.scope);
+    let scope = |label: &str, key: &str, scope: Scope| {
+        ui::button(label)
+            .key(key)
+            .size("sm")
+            .on(plot.scope == scope)
+            .on_click(Msg::Graph(scope))
+    };
+    let mut controls = ui::row()
         .key("scope")
+        .role("rbook.scope")
         .align("center")
         .gap("sm")
-        .child(
-            ui::button("Local")
-                .key("local")
-                .on(scope == Scope::Local)
-                .disabled(current.is_none())
-                .on_click(Msg::Graph(Scope::Local)),
-        )
-        .child(
-            ui::button("All")
-                .key("all")
-                .on(scope == Scope::All)
-                .on_click(Msg::Graph(Scope::All)),
-        )
-        .child(muted(
-            "count",
-            format!("{} notes · {} links", map.nodes.len(), map.edges.len()),
-        ));
-    // Swap the whole plot on scope changes rather than diffing unrelated edges.
-    let key = match scope {
-        Scope::Local => "local",
-        Scope::All => "all",
-    };
-    let dense = map.nodes.len() > 120;
-    let mut plot = html::div()
-        .key(key)
-        .class(if dense { "net dense" } else { "net" });
-    let grid = |v: f32| (v * f32::from(STEPS)).round() as u16;
-    let points: Vec<_> = map.nodes.iter().map(|p| (grid(p.x), grid(p.y))).collect();
-    for &(a, b) in &map.edges {
-        let (x, y) = points[a];
-        let (u, v) = points[b];
-        let slope = if (x < u) == (y < v) { "down" } else { "up" };
-        let strong = if Some(map.nodes[a].id) == current || Some(map.nodes[b].id) == current {
-            " lit"
-        } else {
-            ""
-        };
-        plot = plot.child(html::div().class(format!(
-            "edge {slope}{strong} x{} y{} w{} h{}",
-            x.min(u),
-            y.min(v),
-            x.abs_diff(u),
-            y.abs_diff(v)
-        )));
+        .wrap(true)
+        .child(scope("Local", "local", Scope::Local).disabled(app.note.is_none()))
+        .child(scope("All", "all", Scope::All));
+    if !app.narrow() {
+        let count = format!("{} notes · {} links", map.nodes.len(), map.edges.len());
+        controls = controls.child(muted("count", count));
+    } else {
+        controls = controls.child(zooms(app.camera));
     }
-    let mut order: Vec<_> = (0..map.nodes.len()).collect();
-    let priority = |id| {
-        if Some(id) == current {
-            0
-        } else if near.binary_search(&id).is_ok() {
-            1
-        } else {
-            2
-        }
-    };
-    order.sort_unstable_by_key(|&i| {
-        (
-            priority(map.nodes[i].id),
-            std::cmp::Reverse(map.nodes[i].degree),
-            i,
-        )
+    let folders = legend(app, plot.scope).map(|(tint, folder)| {
+        html::span(folder)
+            .key(format!("t{tint}"))
+            .class(format!("folder t{tint}"))
     });
-    let mut labels = Vec::new();
-    let width = (app.cols as f64 * app.cell_w - 110.).clamp(120., 920.) as f32;
-    let height = (app.rows as f64 * app.cell_h - 220.).max(120.) as f32;
-    for i in order {
-        let p = &map.nodes[i];
-        let (x, y) = points[i];
-        let name = stem(&app.vault.notes()[p.id]);
-        let d = ((p.degree as f32).sqrt() * 2.).round().min(12.) as u16;
-        let tone = match priority(p.id) {
-            0 => " focus",
-            1 => " near",
-            _ => "",
-        };
-        let mut class = format!("dot{tone} x{x} y{y} d{d}");
-        let radius = (name.width() as f32 * 3.8).clamp(14., 65.);
-        let cx = (p.x * width).clamp(radius - 38., width - radius + 38.);
-        let cy = p.y * height;
-        if (!dense || priority(p.id) < 2 || p.degree > 12)
-            && labels.iter().all(|&(a, b, r): &(f32, f32, f32)| {
-                (a - cx).abs() > r + radius + 10. || (b - cy).abs() > 34.
-            })
-        {
-            labels.push((cx, cy, radius));
-            class.push_str(" named");
-        }
-        if p.x * width < 45. {
-            class.push_str(" west");
-        }
-        if (1. - p.x) * width < 45. {
-            class.push_str(" east");
-        }
-        plot = plot.child(
-            html::el("button")
-                .key(format!("n{}", p.id))
-                .class(class)
-                .title(name)
-                .on_click(Msg::OpenNode(p.id)),
-        );
+    let class = if app.narrow() {
+        "folders below"
+    } else {
+        "folders"
+    };
+    controls = controls.child(html::div().key("folders").class(class).children(folders));
+    if !app.narrow() {
+        controls = controls.child(zooms(app.camera));
     }
-    [controls.into(), plot.into()]
+    let crowd = if !host.reports && plot.dots.len() > 60 {
+        "rbook.links.crowd"
+    } else {
+        "rbook.links"
+    };
+    let kinds = [
+        ("links", crowd, "Links between the notes"),
+        ("own", "rbook.links", "Links of the open note"),
+    ];
+    let pictures = kinds
+        .into_iter()
+        .zip(links)
+        .map(|((key, role, alt), blob)| {
+            ui::image()
+                .key(key)
+                .role(role)
+                .blob(blob.as_str())
+                .alt(alt)
+                .w(f64::from(plot.size.0))
+                .h(f64::from(plot.size.1))
+        });
+    let notes = app.vault.notes();
+    let dots = plot.dots.iter().map(|dot| {
+        let path = &notes[dot.id];
+        html::el("button")
+            .key(format!("n{}", dot.id))
+            .class(dot.class.as_str())
+            .attr("data-name", stem(path))
+            .aria(path.as_str())
+            .on_click(Msg::OpenNode(dot.id))
+    });
+    let half = 0.5 / aim.camera.zoom;
+    let eye = place(step(aim.camera.x - half, 1.), step(aim.camera.y - half, 1.));
+    let eye = html::div().key("eye").class(format!("eye {eye}"));
+    let zoom = format!("z{}", level(app.camera));
+    let mut plane = html::div().key("plane").child(eye);
+    if host.reports {
+        plane = plane.class(format!("plane {zoom}"));
+    } else {
+        let sides = SIDES.map(|side| html::div().key(side).class(side));
+        let strips = [("col", "x"), ("row", "y")];
+        let strips = strips.into_iter().flat_map(|(kind, way)| {
+            (0..=STEPS).map(move |i| {
+                html::div()
+                    .key(format!("{way}{i}"))
+                    .class(format!("{kind} {way}{i}"))
+            })
+        });
+        plane = plane
+            .class("plane")
+            .child(html::div().key("frame").class("frame").children(sides))
+            .child(html::div().key("strips").class("strips").children(strips));
+    }
+    let plane = plane
+        .children(pictures)
+        .child(ground(app.camera, host, plot.size))
+        .children(dots);
+    let view: Node<Msg> = if host.reports {
+        let view = ui::scroll().key("view").role("rbook.view");
+        view.prop("report", true).child(plane).into()
+    } else {
+        html::div().key("view").class("view").child(plane).into()
+    };
+    // Swap the whole plot on scope changes rather than diffing unrelated notes.
+    let mut net = html::div().key(key(plot.scope)).class("net");
+    if !host.reports {
+        let mark = if aim.jump { zoom + " jump" } else { zoom };
+        net = net.child(html::div().key("mark").class(mark));
+    }
+    [controls.into(), net.child(view).into()]
+}
+
+// A double click names the node it hit and no more, so the ground is made of cells.
+fn ground(camera: Camera, host: Host, size: (f32, f32)) -> Node<Msg> {
+    let size = (size.0 * camera.zoom, size.1 * camera.zoom);
+    let cell = CELL.max((size.0 * size.1 / CELLS).sqrt());
+    let across = (size.0 / cell).ceil() as usize;
+    let down = (size.1 / cell).ceil() as usize;
+    let look = |column: usize, row: usize| {
+        let x = (column as f32 + 0.5) / across as f32;
+        let y = (row as f32 + 0.5) / down as f32;
+        let zoom = camera.zoom * Camera::STEP;
+        if host.reports {
+            camera.zoom_to(zoom, camera.project((x, y), (1., 1.)))
+        } else {
+            camera.zoom_to(zoom, MIDDLE).look_at(x, y)
+        }
+    };
+    let rows = (0..down).map(|row| {
+        let cells = (0..across).map(|column| {
+            html::div()
+                .key(format!("c{column}"))
+                .class("cell")
+                .on_dblclick(Msg::Look(look(column, row)))
+        });
+        html::div()
+            .key(format!("r{row}"))
+            .class("cells")
+            .children(cells)
+    });
+    html::div()
+        .key("ground")
+        .class("ground")
+        .children(rows)
+        .into()
+}
+
+fn zooms(camera: Camera) -> Node<Msg> {
+    let to = |zoom: f32| Msg::Look(camera.zoom_to(zoom, MIDDLE));
+    let button = |label: &str, key: &str, aria: &str| {
+        ui::button(label)
+            .key(key)
+            .variant("quiet")
+            .size("sm")
+            .aria(aria)
+    };
+    let (out, top) = (level(camera) == 0, level(camera) == TOP);
+    let now = format!("{:.0}%", camera.zoom * 100.);
+    html::div()
+        .key("zoom")
+        .class("zooms")
+        .child(
+            button("−", "out", "Zoom out")
+                .disabled(out)
+                .on_click(to(camera.zoom / Camera::STEP)),
+        )
+        .child(html::span(now).key("now").class("now"))
+        .child(
+            button("+", "in", "Zoom in")
+                .disabled(top)
+                .on_click(to(camera.zoom * Camera::STEP)),
+        )
+        .child(
+            button("Fit", "fit", "Show the whole graph")
+                .disabled(out)
+                .on_click(Msg::Look(Camera::HOME)),
+        )
+        .into()
 }

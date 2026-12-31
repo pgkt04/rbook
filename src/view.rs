@@ -1,4 +1,7 @@
+mod doc;
 pub mod graph;
+
+pub use doc::STYLE as DOC_STYLE;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -6,13 +9,12 @@ use tern_sdk::Capabilities;
 use tern_sdk::ui::{self, Node, View};
 use tern_sdk::wire::{feature, kind};
 
-use crate::app::{App, Find, Msg, Note, Screen};
+use crate::app::{App, Find, Msg, Screen};
 use crate::graph::Scope;
 use crate::vault::{self, Entry};
 
 pub const SEARCH: &str = "dock.find-row.search";
 pub const TOP: &str = "main.head";
-pub const TRAIL_SEP: &str = " / ";
 
 pub const LIST_BASIS: f64 = 0.25;
 pub const LIST_MAX_CH: f64 = 32.0;
@@ -79,11 +81,54 @@ pub const STICKY_STYLE: &str = r#"
 .sf-measure:has(> .net) {
   height: 100%;
   gap: 10px;
+  padding-bottom: calc(var(--sf-dock-h, 6em) + 12px) !important;
 }
-.sf-measure > .net {
-  flex: 1 1 0;
-  height: auto;
+.view {
+  --grow: 240ms cubic-bezier(0.2, 0.7, 0.3, 1);
+  touch-action: pan-x pan-y;
 }
+.view > .plane { transition: width var(--grow), height var(--grow); }
+.net:has(> .jump) > .view { --grow: 0s; }
+.strips {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.col, .row {
+  --low: calc(0.5 / var(--zoom));
+  --at: calc(100% * clamp(
+    var(--low) + (var(--low) - var(--f)) * 0.02,
+    var(--f),
+    1 - var(--low) - (var(--f) - 1 + var(--low)) * 0.02
+  ));
+  position: absolute;
+}
+.col {
+  --f: calc(var(--x) / 128);
+  left: var(--at);
+  top: 0;
+  bottom: 0;
+  scroll-snap-align: none center;
+  transition: left var(--grow), scroll-snap-align 280ms step-end allow-discrete;
+}
+.row {
+  --f: calc(var(--y) / 128);
+  top: var(--at);
+  left: 0;
+  right: 0;
+  scroll-snap-align: center none;
+  transition: top var(--grow), scroll-snap-align 280ms step-end allow-discrete;
+}
+.net:has(> .z0) :is(.col:not(.x64), .row:not(.y64)) { scroll-snap-align: none; }
+@media (prefers-reduced-motion: reduce) {
+  .view { --grow: 80ms step-end; }
+}
+@media (pointer: coarse) {
+  [data-role="rbook.scope"] > .zooms > button { min-width: 44px; min-height: 44px; }
+}
+[data-role="rbook.doc"] { font: 15px/1.65 var(--sf-sans); }
+.folder, .now, .dot::after { font-family: var(--sf-sans); }
 "#;
 
 // Tern's sheets are drawn on a 16px line. Around the split sit main's padding,
@@ -119,6 +164,8 @@ pub struct Host {
     styles: bool,
     crumbs: bool,
     graph: bool,
+    // Says where a scrolled view rests.
+    pub reports: bool,
 }
 
 impl Host {
@@ -131,8 +178,14 @@ impl Host {
             },
             styles: caps.has_feature(feature::STYLES),
             crumbs: caps.has_kind(kind::BREADCRUMB),
-            graph: caps.has_kind(kind::EL) && caps.has_feature(feature::STYLES),
+            graph: caps.has_feature(feature::STYLES) && caps.has_feature(feature::BLOBS),
+            reports: caps.has_kind(kind::SCROLL),
         }
+    }
+
+    // A note's links are elements that take a click; without them it cannot be read here.
+    pub fn draws(caps: &Capabilities) -> bool {
+        caps.has_kind(kind::EL)
     }
 
     // `still` is Reduce Motion: the panes then jump instead of gliding.
@@ -141,16 +194,29 @@ impl Host {
             .main(main(app, self, still))
             .dock(dock(app, self))
     }
+
+    pub fn graph(
+        self,
+        app: &App,
+        plot: &graph::Plot,
+        links: &[String],
+        aim: graph::Aim,
+    ) -> View<Msg> {
+        let main = top(app, self).children(graph::body(app, self, plot, links, aim));
+        View::new().main(main).dock(dock(app, self))
+    }
 }
 
-fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
+fn top(app: &App, host: Host) -> ui::Col<Msg> {
     let mut col = ui::col().child(head(app, host));
     if let Some(version) = &app.newer {
         col = col.child(muted("update", notice(version)));
     }
-    if let Screen::Graph(scope) = app.screen {
-        return col.children(graph::body(app, scope)).into();
-    }
+    col
+}
+
+fn main(app: &App, host: Host, still: bool) -> Node<Msg> {
+    let col = top(app, host);
     if app.narrow() {
         return if app.screen == Screen::List {
             col.child(list_body(app))
@@ -244,6 +310,9 @@ fn head(app: &App, host: Host) -> Node<Msg> {
                 path: note.path.clone(),
                 label: vault::name(&note.path).to_owned(),
             });
+            if note.headed() {
+                return crumbs(&steps, "head", app, host);
+            }
             let title = ui::text(vec![ui::span(note.title.clone()).style("strong")]);
             ui::row()
                 .key("head")
@@ -318,7 +387,7 @@ pub fn trail(app: &App) -> Vec<Step> {
     steps(app, &app.dir)
 }
 
-fn steps(app: &App, dir: &str) -> Vec<Step> {
+pub fn steps(app: &App, dir: &str) -> Vec<Step> {
     let mut steps = vec![Step {
         path: String::new(),
         label: root_name(app),
@@ -334,11 +403,6 @@ fn steps(app: &App, dir: &str) -> Vec<Step> {
         });
     }
     steps
-}
-
-pub fn breadcrumb(app: &App) -> String {
-    let labels: Vec<String> = trail(app).into_iter().map(|step| step.label).collect();
-    labels.join(TRAIL_SEP)
 }
 
 pub fn stem(path: &str) -> &str {
@@ -443,7 +507,7 @@ fn note_body(app: &App) -> Vec<Node<Msg>> {
         return vec![muted("hint", "Pick a note")];
     };
     let mut nodes = Vec::new();
-    if !app.narrow() {
+    if !app.narrow() && !note.headed() {
         nodes.push(
             ui::text(note.title.clone())
                 .key("title")
@@ -451,37 +515,11 @@ fn note_body(app: &App) -> Vec<Node<Msg>> {
                 .into(),
         );
     }
-    if app.links_open {
-        nodes.push(links(note));
-    }
     nodes.push(match &note.error {
         Some(err) => ui::text(err.clone()).key("doc").tone("error").into(),
-        None => document(note),
+        None => doc::body(note),
     });
     nodes
-}
-
-fn links(note: &Note) -> Node<Msg> {
-    if note.links.is_empty() {
-        return muted("links", "No links");
-    }
-    let rows = note.links.iter().enumerate().map(|(i, link)| {
-        let row = ui::item(link.label.clone()).key(row_key((i, link.target.as_str())));
-        match &link.path {
-            Some(path) => row.detail(path.clone()).on_select(open_note(path)),
-            None => row.detail("missing").disabled(true),
-        }
-    });
-    ui::list().key("links").children(rows).into()
-}
-
-fn document(note: &Note) -> Node<Msg> {
-    let marks = note
-        .marks
-        .iter()
-        .map(|m| ui::span(m.clone()).style("link"))
-        .collect::<Vec<_>>();
-    ui::md(note.source.clone()).key("doc").marks(marks).into()
 }
 
 fn dock(app: &App, host: Host) -> Node<Msg> {
@@ -497,19 +535,6 @@ fn dock(app: &App, host: Host) -> Node<Msg> {
             .key("files")
             .on(!app.list_hidden)
             .on_click(Msg::ToggleList);
-        items.push(toggle.into());
-    }
-    let links_shown = !graph && (app.screen == Screen::Note || !app.narrow());
-    if let Some(note) = app
-        .note
-        .as_ref()
-        .filter(|n| n.error.is_none() && links_shown)
-    {
-        let label = format!("Links {}", note.links.len());
-        let toggle = ui::button(label)
-            .key("links")
-            .on(app.links_open)
-            .on_click(Msg::ToggleLinks);
         items.push(toggle.into());
     }
     if host.graph && !graph && !app.vault.notes().is_empty() {
@@ -581,7 +606,8 @@ fn search(app: &App) -> Node<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::NoteLink;
+    use crate::app::Note;
+    use crate::doc::tests::linked;
     use crate::vault::Vault;
     use std::path::PathBuf;
 
@@ -630,25 +656,15 @@ mod tests {
             .collect()
     }
 
+    const LINKED: &str = "see [[a/y]] and [[gone]]";
+
     fn with_note(mut app: App) -> App {
         app.screen = Screen::Note;
         app.note = Some(Note {
             path: "a/x.md".into(),
             title: "x".into(),
-            source: "see [[y]] and [[gone]]".into(),
-            marks: vec!["[[y]]".into(), "[[gone]]".into()],
-            links: vec![
-                NoteLink {
-                    label: "y".into(),
-                    target: "y".into(),
-                    path: Some("a/y.md".into()),
-                },
-                NoteLink {
-                    label: "gone".into(),
-                    target: "gone".into(),
-                    path: None,
-                },
-            ],
+            source: LINKED.into(),
+            links: linked(LINKED),
             error: None,
             line: None,
         });
@@ -827,14 +843,13 @@ mod tests {
     }
 
     #[test]
-    fn narrow_note_shows_marked_md_and_files() {
+    fn narrow_note_shows_the_text_and_files() {
         let a = with_note(app(40));
         let (main, dock) = regions(&a);
         let doc = find(&main, "doc").expect("doc");
-        assert_eq!(doc.kind(), "md");
-        assert_eq!(doc.props()["marks"].as_array().map(Vec::len), Some(2));
+        assert_eq!(doc.kind(), kind::EL);
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "files", "links", "graph", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "files", "graph", "gap", "quit"]);
         assert!(find(&main, "list").is_none() && find(&main, "split").is_none());
     }
 
@@ -862,7 +877,7 @@ mod tests {
         assert!(find(note, "doc").is_some());
         assert_eq!(crumbs(&main.child_nodes()[0]), [("/", "brain")]);
         let buttons: Vec<&str> = bar(&dock).child_nodes().iter().map(key).collect();
-        assert_eq!(buttons, ["back", "files", "links", "graph", "gap", "quit"]);
+        assert_eq!(buttons, ["back", "files", "graph", "gap", "quit"]);
         let files = find(bar(&dock), "files").expect("files");
         assert_eq!(files.props()["on"], true);
     }
@@ -884,7 +899,6 @@ mod tests {
     fn the_head_is_a_trail_of_folders_from_the_vault_root() {
         let mut a = app(200);
         a.dir = "my notes/ünï cödé 日本/deep".into();
-        assert_eq!(breadcrumb(&a), "brain / my notes / ünï cödé 日本 / deep");
         let (main, _) = regions(&a);
         let head = &main.child_nodes()[0];
         assert_eq!(key(head), "head");
@@ -915,7 +929,6 @@ mod tests {
     fn a_vault_at_the_file_system_root_still_has_a_root_crumb() {
         let mut a = App::new(Vault::from_paths(PathBuf::from("/"), ["a/x.md".to_owned()]));
         a.dir = "a".into();
-        assert_eq!(breadcrumb(&a), "rbook / a");
         let (main, _) = regions(&a);
         assert_eq!(
             crumbs(&main.child_nodes()[0]),
@@ -1053,7 +1066,7 @@ mod tests {
     fn tern() -> Host {
         Host::of(&Capabilities {
             kinds: vec![kind::SPLIT.into(), kind::BREADCRUMB.into(), kind::EL.into()],
-            features: vec![feature::STYLES.into()],
+            features: vec![feature::STYLES.into(), feature::BLOBS.into()],
             ..Default::default()
         })
     }
@@ -1148,28 +1161,22 @@ mod tests {
     }
 
     #[test]
-    fn narrow_list_screen_hides_links_of_the_open_note() {
+    fn narrow_list_screen_hides_the_open_note() {
         let mut a = with_note(app(40));
         a.screen = Screen::List;
-        let (main, dock) = regions(&a);
+        let (main, _) = regions(&a);
         assert!(find(&main, "list").is_some());
         assert!(find(&main, "doc").is_none() && find(&main, "split").is_none());
-        assert!(find(bar(&dock), "links").is_none());
-        a.cols = 200;
-        let (_, dock) = regions(&a);
-        assert!(find(bar(&dock), "links").is_some());
     }
 
     #[test]
-    fn open_links_come_before_md_and_missing_is_disabled() {
-        let mut a = with_note(app(40));
-        a.links_open = true;
-        let (main, _) = regions(&a);
-        let kinds: Vec<&str> = main.child_nodes().iter().map(Node::kind).collect();
-        assert_eq!(kinds, ["row", "list", "md"]);
-        let links = &main.child_nodes()[1];
-        assert_eq!(links.child_nodes()[1].props()["disabled"], true);
-        assert!(links.child_nodes()[0].props().get("disabled").is_none());
+    fn a_title_the_text_already_opens_with_is_not_repeated() {
+        for cols in [40, 200] {
+            let mut a = with_note(app(cols));
+            assert!(find(&regions(&a).0, "title").is_some());
+            a.note.as_mut().unwrap().source = "# x\n\nwords".into();
+            assert!(find(&regions(&a).0, "title").is_none());
+        }
     }
 
     #[test]

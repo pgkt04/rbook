@@ -1,4 +1,5 @@
 mod app;
+mod doc;
 mod graph;
 mod links;
 mod plain;
@@ -17,14 +18,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
 
-use tern_sdk::wire::{RevealAt, ScrollBy, feature};
+use tern_sdk::wire::{RevealAt, ScrollBy, blob_id, feature};
 use tern_sdk::{
-    Capabilities, Event, Font, Input, Options, Session, Surface, SurfaceOptions, Waker,
+    Capabilities, Event, Font, Input, Key, Options, Session, Surface, SurfaceOptions, Waker,
 };
 
 use crate::app::{App, Effect, Msg};
+use crate::graph::{Camera, Scope};
 use crate::search::TextIndex;
 use crate::vault::Vault;
+use crate::view::graph::{Aim, Plot};
 use crate::view::{Host, Layout};
 
 const USAGE: &str = "usage: rbook [DIR] [NOTE]
@@ -105,7 +108,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let connect = || {
         let options = Options::new().app("rbook").version(update::CURRENT);
-        Session::<Msg>::connect(options)
+        let session = Session::<Msg>::connect(options)?;
+        Ok::<_, tern_sdk::Error>(session.filter(|session| Host::draws(session.caps())))
     };
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
@@ -331,7 +335,12 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             }
             Some(Input::Key(key)) => {
                 reopens = 0;
-                app.key(&key)
+                if let Some(edge) = nudge(&app, host, &key) {
+                    surface_lost(session.reveal(sf.id, &edge, RevealAt::Nearest))?;
+                    Effect::Nothing
+                } else {
+                    app.key(&key)
+                }
             }
             Some(Input::Event(Event::Resize(_))) => {
                 reopens = 0;
@@ -344,11 +353,13 @@ fn run(session: &mut Session<Msg>, mut app: App) -> Result<Stop, tern_sdk::Error
             }
             // The glide duration follows Reduce Motion before the next click.
             Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
-            Some(Input::Event(_) | Input::Clipboard(_)) => Effect::Nothing,
+            Some(Input::Event(event)) => sf.scrolled(&mut app, &event),
+            Some(Input::Clipboard(_)) => Effect::Nothing,
         };
         if effect == Effect::Quit {
             return Ok(Stop::Quit);
         }
+        app.camera = view::graph::settle(app.camera);
         if !session.is_open(sf.id) || surface_lost(apply(session, &mut sf, &app, host, effect))? {
             if reopens == MAX_REOPENS {
                 return Ok(Stop::GaveUp(gave_up(last_error.as_deref())));
@@ -414,21 +425,124 @@ fn wake_on_winch(waker: Option<Waker>) {
 
 struct Page {
     id: Surface,
-    graph_styled: bool,
+    // The last graph, at every zoom it was drawn at.
+    plotted: Option<Plotted>,
+    plots: Vec<(f32, Plot, Vec<String>)>,
+    // What the host shows as far as known, and where it was last sent.
+    shown: Camera,
+    aim: Aim,
+    // The view's size when it last rested, and the grid's.
+    rested: Option<((f64, f64), (u32, u32))>,
+}
+
+// A host that does not say where its view is can still move it by a step.
+fn nudge(app: &App, host: Host, key: &Key) -> Option<String> {
+    match app.screen {
+        app::Screen::Graph(scope) if !host.reports => view::graph::beyond(scope, key),
+        _ => None,
+    }
+}
+
+// What a drawn graph depends on besides the zoom.
+#[derive(PartialEq)]
+struct Plotted {
+    scope: Scope,
+    note: Option<usize>,
+    size: (u32, u32),
+    cell: (f64, f64),
 }
 
 impl Page {
+    fn new(id: Surface) -> Page {
+        Page {
+            id,
+            plotted: None,
+            plots: Vec::new(),
+            shown: Camera::HOME,
+            aim: Aim {
+                camera: Camera::HOME,
+                jump: false,
+            },
+            rested: None,
+        }
+    }
+
+    fn scrolled(&mut self, app: &mut App, event: &Event) -> Effect {
+        if !matches!(app.screen, app::Screen::Graph(_)) {
+            return Effect::Nothing;
+        }
+        let Some(camera) = view::graph::seen(app.camera, event) else {
+            return Effect::Nothing;
+        };
+        let now = (view::graph::extent(event), (app.cols, app.rows));
+        let before = self.rested.replace(now);
+        // The host resized the view and says so next: this is not where the user went.
+        if before.is_some_and(|(view, grid)| view != now.0 && grid == now.1) {
+            return Effect::Nothing;
+        }
+        self.shown = camera;
+        app.update(Msg::Look(camera))
+    }
+
     fn render(
         &mut self,
         session: &mut Session<Msg>,
         app: &App,
         host: Host,
     ) -> Result<(), tern_sdk::Error> {
-        if !self.graph_styled && matches!(app.screen, app::Screen::Graph(_)) {
-            session.stylesheet(self.id, "graph", Some(&view::graph::stylesheet()))?;
-            self.graph_styled = true;
+        let app::Screen::Graph(scope) = app.screen else {
+            self.shown = Camera::HOME;
+            return session.render(self.id, host.view(app, session.caps().reduce_motion));
+        };
+        let wanted = Plotted {
+            scope,
+            note: app.current_id(),
+            size: (app.cols, app.rows),
+            cell: (app.cell_w, app.cell_h),
+        };
+        let camera = app.camera;
+        let before = std::mem::replace(&mut self.shown, camera);
+        let mut moved = camera != before;
+        if moved {
+            self.aim.jump = false;
         }
-        session.render(self.id, host.view(app, session.caps().reduce_motion))
+        if self.plotted.as_ref() != Some(&wanted) {
+            if self.plotted.is_none() {
+                session.stylesheet(self.id, "graph", Some(&view::graph::stylesheet(host)))?;
+            }
+            self.plotted = Some(wanted);
+            self.plots.clear();
+            moved = true;
+        }
+        // Without reports only the host knows the middle, and its sheet keeps it.
+        let kept = !host.reports && camera == before.zoom_to(camera.zoom, view::graph::MIDDLE);
+        moved &= camera.zoom > 1. && !kept;
+        if moved {
+            self.aim = Aim { camera, jump: true };
+        }
+        let drawn = self
+            .plots
+            .iter()
+            .position(|(zoom, ..)| *zoom == camera.zoom);
+        let at = drawn.unwrap_or(self.plots.len());
+        if drawn.is_none() {
+            let plot = Plot::new(app, host, scope);
+            // Tern hashes a blob itself, but rmux and rsttyd 3.38 drop one that does not
+            // name its id, and the SDK has no field for it: it goes after the type.
+            let mut links = Vec::with_capacity(plot.links.len());
+            for svg in &plot.links {
+                let mime = format!("image/svg+xml;id={}", blob_id(svg.as_bytes()));
+                links.push(session.blob(svg.clone().into_bytes(), Some(&mime))?);
+            }
+            self.plots.push((camera.zoom, plot, links));
+        }
+        let (_, plot, links) = &self.plots[at];
+        session.render(self.id, host.graph(app, plot, links, self.aim))?;
+        if moved {
+            let eye = view::graph::node(scope, "eye");
+            session.reveal(self.id, &eye, RevealAt::Nearest)?;
+        }
+        Ok(())
     }
 }
 
@@ -450,16 +564,14 @@ fn open_surface(
     )?;
     if session.caps().has_feature(feature::STYLES) {
         session.stylesheet(sf, "hits", Some(view::HITS_STYLE))?;
+        session.stylesheet(sf, "doc", Some(view::DOC_STYLE))?;
         let side = match host.layout {
             Layout::Split => view::SPLIT_STYLE,
             Layout::Row => view::STICKY_STYLE,
         };
         session.stylesheet(sf, "side", Some(side))?;
     }
-    let mut page = Page {
-        id: sf,
-        graph_styled: false,
-    };
+    let mut page = Page::new(sf);
     page.render(session, app, host)?;
     session.focus(sf, Some(view::SEARCH))?;
     session.reveal(sf, view::TOP, RevealAt::Start)?;
@@ -577,7 +689,7 @@ mod tests {
         fn new(kinds: &str, app: App) -> Bench {
             let wire = Rc::new(RefCell::new(Wire::default()));
             let hello = format!(
-                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll","styles"],"credits":2,"cols":200}}"#
+                r#"{{"r":"hello","v":1,"term":"tern","kinds":[{kinds}],"features":["scroll","styles","blobs"],"credits":2,"cols":200}}"#
             );
             let term = Host {
                 wire: Rc::clone(&wire),
@@ -611,8 +723,10 @@ mod tests {
             let effect = match input {
                 Some(Input::Msg(msg, _)) => self.app.update(msg),
                 Some(Input::Event(Event::Motion(_))) => Effect::Redraw,
+                Some(Input::Event(event)) => self.sf.scrolled(&mut self.app, &event),
                 _ => Effect::Nothing,
             };
+            self.app.camera = view::graph::settle(self.app.camera);
             apply(
                 &mut self.session,
                 &mut self.sf,
@@ -647,7 +761,7 @@ mod tests {
             r#"{"ev":"action","sf":"s1","id":"dock.bar.graph","act":"click"}"#,
         ));
         bench.turn(Some(
-            r#"{"ev":"action","sf":"s1","id":"main.local.n1","act":"click"}"#,
+            r#"{"ev":"action","sf":"s1","id":"main.local.view.plane.n1","act":"click"}"#,
         ));
         assert_eq!(bench.app.note.as_ref().unwrap().title, "Journey");
         bench.turn(Some(
@@ -655,6 +769,151 @@ mod tests {
         ));
         assert_eq!(bench.app.note.as_ref().unwrap().path, "home.md");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_a_link_in_the_text_opens_that_note_and_back_returns() {
+        let root = std::env::temp_dir().join(format!("rbook-inline-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let text = "plain\n\nto [[trip]] or\n\n| a |\n|---|\n| [**x**](trip.md) |\n";
+        fs::write(root.join("home.md"), text).unwrap();
+        fs::write(root.join("trip.md"), "# Journey").unwrap();
+        for kinds in [r#""el","split""#, r#""el""#] {
+            let app = start(Vault::open(&root).unwrap(), None, Some("home.md".into()));
+            let mut bench = Bench::new(kinds, app);
+            let page = bench.opened.concat();
+            let links: Vec<String> = page
+                .split(r#"{"id":""#)
+                .filter(|node| node.split(r#""c":["#).next().unwrap().contains("rb-link"))
+                .map(|node| node.split('"').next().unwrap().to_owned())
+                .collect();
+            assert_eq!(links.len(), 2, "{page}");
+            for id in links {
+                bench.turn(Some(&format!(
+                    r#"{{"ev":"action","sf":"s1","id":"{id}","act":"click"}}"#
+                )));
+                assert_eq!(bench.app.note.as_ref().unwrap().title, "Journey");
+                bench.turn(Some(
+                    r#"{"ev":"action","sf":"s1","id":"dock.bar.back","act":"click"}"#,
+                ));
+                assert_eq!(bench.app.note.as_ref().unwrap().path, "home.md");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopening_a_graph_sends_its_drawing_once() {
+        let root = std::env::temp_dir().join(format!("rbook-drawn-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("home.md"), "[[trip]]").unwrap();
+        fs::write(root.join("trip.md"), "").unwrap();
+        let app = start(Vault::open(&root).unwrap(), None, Some("home.md".into()));
+        fs::remove_dir_all(&root).ok();
+        let mut bench = Bench::new(r#""el","split""#, app);
+        let open = r#"{"ev":"action","sf":"s1","id":"dock.bar.graph","act":"click"}"#;
+        let back = r#"{"ev":"action","sf":"s1","id":"dock.bar.back","act":"click"}"#;
+        bench.turn(Some(open));
+        let drawn = bench.sf.plots[0].2.clone();
+        bench.turn(Some(back));
+        let frames = bench.turn(Some(open)).concat();
+        assert!(drawn.iter().all(|links| frames.contains(links)));
+        assert_eq!(bench.sf.plots.len(), 1);
+        assert_eq!(bench.sf.plots[0].2, drawn);
+    }
+
+    // A graph of two linked notes on a host with these kinds.
+    fn charted(name: &str, kinds: &str) -> Bench {
+        let root = std::env::temp_dir().join(format!("rbook-{name}-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("home.md"), "[[trip]]").unwrap();
+        fs::write(root.join("trip.md"), "").unwrap();
+        let mut app = start(Vault::open(&root).unwrap(), None, Some("home.md".into()));
+        app.update(Msg::Graph(Scope::Local));
+        app.map(Scope::Local);
+        fs::remove_dir_all(&root).unwrap();
+        Bench::new(kinds, app)
+    }
+
+    fn acted(id: &str, act: &str) -> String {
+        format!(r#"{{"ev":"action","sf":"s1","id":"main.local.{id}","act":"{act}"}}"#)
+    }
+
+    fn zoomed(way: &str) -> String {
+        format!(r#"{{"ev":"action","sf":"s1","id":"main.scope.zoom.{way}","act":"click"}}"#)
+    }
+
+    const REVEAL: &str = r#"["reveal","main.local.view.plane.eye","nearest"]"#;
+
+    #[test]
+    fn the_zoom_buttons_grow_the_plane_around_the_middle() {
+        let mut bench = charted("zoomed", r#""el","split","scroll""#);
+        let near = bench.turn(Some(&zoomed("in"))).concat();
+        assert!(near.contains(r#"["set","main.local.view.plane",{"class":"plane z1"}]"#));
+        assert!(near.contains(REVEAL) && !near.contains("plane.links"));
+        assert_eq!(bench.app.camera, Camera::HOME.zoom_to(1.5, (0.5, 0.5)));
+        assert_eq!(bench.sf.aim.camera, bench.app.camera);
+        let far = bench.turn(Some(&zoomed("out"))).concat();
+        assert!(!far.contains(REVEAL) && !far.contains("plane.links"));
+        bench.turn(Some(&zoomed("in")));
+        assert_eq!(bench.sf.plots.len(), 2);
+    }
+
+    #[test]
+    fn a_scroll_report_moves_the_camera_and_sends_nothing() {
+        let mut bench = charted("panned", r#""el","split","scroll""#);
+        bench.turn(Some(&zoomed("in")));
+        bench.turn(Some(&zoomed("in")));
+        let report = |left: u32, width: u32| {
+            format!(
+                r#"{{"ev":"scroll","sf":"s1","id":"main.local.view","value":{{"top":0,"left":{left},"view":{{"w":400,"h":200}},"content":{{"w":{width},"h":450}}}}}}"#
+            )
+        };
+        assert!(bench.turn(Some(&report(250, 900))).is_empty());
+        let camera = bench.app.camera;
+        assert_eq!((camera.zoom, camera.x), (2.25, 0.5));
+        assert!((camera.y - 0.5 / 2.25).abs() < 1e-6);
+        let resized = report(0, 900).replace(r#""w":400"#, r#""w":401"#);
+        assert!(bench.turn(Some(&resized)).is_empty());
+        assert_eq!(bench.app.camera, camera);
+        // Late news from another zoom says nothing about this one.
+        assert!(bench.turn(Some(&report(0, 600))).is_empty());
+        assert_eq!(bench.app.camera, camera);
+        let near = bench.turn(Some(&zoomed("in"))).concat();
+        assert!(near.contains(REVEAL));
+        assert_eq!(
+            (bench.app.camera.x, bench.app.camera.y),
+            (camera.x, camera.y)
+        );
+    }
+
+    #[test]
+    fn a_double_click_zooms_in_on_its_cell() {
+        let corner = "view.plane.ground.r0.c0";
+        let mut bench = charted("doubled", r#""el","split","scroll""#);
+        let near = bench.turn(Some(&acted(corner, "dblclick"))).concat();
+        assert!(near.contains(REVEAL));
+        let camera = bench.app.camera;
+        assert!(camera.zoom == 1.5 && camera.x < 0.4 && camera.y < 0.5);
+    }
+
+    #[test]
+    fn a_host_without_reports_keeps_the_middle_itself() {
+        let mut bench = charted("kept", r#""el""#);
+        let near = bench.turn(Some(&zoomed("in"))).concat();
+        assert!(near.contains(r#"["set","main.local.mark",{"class":"z1"}]"#));
+        assert!(!near.contains(r#"["reveal""#));
+        for node in ["main.local", "main.local.view", "main.local.view.plane"] {
+            assert!(!near.contains(&format!(r#"["set","{node}","#)), "{node}");
+        }
+        assert!(!near.contains(r#""main.local.view.plane.strips"#));
+        let jump = acted("view.plane.ground.r0.c0", "dblclick");
+        let near = bench.turn(Some(&jump)).concat();
+        assert!(near.contains(REVEAL) && near.contains(r#"{"class":"z2 jump"}"#));
+        assert_eq!(
+            nudge(&bench.app, bench.host, &Key::named("left")).unwrap(),
+            "main.local.view.plane.frame.left"
+        );
     }
 
     const FILES: &str = r#"{"ev":"action","sf":"s1","id":"dock.bar.files","act":"click"}"#;

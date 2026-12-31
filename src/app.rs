@@ -1,15 +1,17 @@
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use tern_sdk::Key;
 
-use crate::graph::{Graph, Map, Scope};
+use crate::graph::{Camera, Graph, Map, Scope};
 use crate::links;
 use crate::search::{self, TextHit, TextIndex};
 use crate::vault::{self, Vault};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    Look(Camera),
     OpenDir(String),
     OpenNote(String),
     Graph(Scope),
@@ -20,7 +22,6 @@ pub enum Msg {
     Files,
     Note,
     ToggleList,
-    ToggleLinks,
     ClearSearch,
     FocusSearch,
     Find(Find),
@@ -76,8 +77,9 @@ pub enum Effect {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteLink {
-    pub label: String,
-    pub target: String,
+    // Where the link stands in the note's source.
+    pub span: Range<usize>,
+    pub to: links::Link,
     pub path: Option<String>,
 }
 
@@ -86,10 +88,16 @@ pub struct Note {
     pub path: String,
     pub title: String,
     pub source: String,
-    pub marks: Vec<String>,
     pub links: Vec<NoteLink>,
     pub error: Option<String>,
     pub line: Option<usize>,
+}
+
+impl Note {
+    // Whether the text opens with a heading, so its title need not be shown twice.
+    pub fn headed(&self) -> bool {
+        self.error.is_none() && self.source.trim_start().starts_with("# ")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,10 +108,10 @@ pub struct App {
     pub find: Find,
     pub index: Index,
     graph: Arc<OnceLock<Graph>>,
+    pub camera: Camera,
     pub screen: Screen,
     pub note: Option<Note>,
     pub history: Vec<String>,
-    pub links_open: bool,
     pub list_hidden: bool,
     pub newer: Option<String>,
     pub cols: u32,
@@ -125,10 +133,10 @@ impl App {
             find: Find::Names,
             index: Index::default(),
             graph: Arc::default(),
+            camera: Camera::HOME,
             screen: Screen::List,
             note: None,
             history: Vec::new(),
-            links_open: false,
             list_hidden: false,
             newer: None,
             cols: 80,
@@ -223,7 +231,12 @@ impl App {
                 self.screen = Screen::List;
                 Effect::Top
             }
+            Msg::Look(camera) => {
+                self.camera = camera;
+                Effect::Redraw
+            }
             Msg::Graph(scope) => {
+                self.camera = Camera::HOME;
                 self.screen = Screen::Graph(if self.note.is_some() {
                     scope
                 } else {
@@ -263,14 +276,6 @@ impl App {
                 self.list_hidden = !self.list_hidden;
                 Effect::Redraw
             }
-            Msg::ToggleLinks => {
-                self.links_open = !self.links_open;
-                if self.links_open {
-                    Effect::Top
-                } else {
-                    Effect::Redraw
-                }
-            }
             Msg::ClearSearch => {
                 self.query.clear();
                 Effect::Top
@@ -289,6 +294,11 @@ impl App {
         }
         if key.is("backspace") {
             return self.pop_char();
+        }
+        if matches!(self.screen, Screen::Graph(_))
+            && let Some(camera) = steer(self.camera, key)
+        {
+            return self.apply(Msg::Look(camera));
         }
         if key.is("enter") && !matches!(self.screen, Screen::Graph(_)) {
             return self.open_first();
@@ -324,27 +334,24 @@ impl App {
         self.note = Some(note);
         self.dir = vault::parent(path).to_string();
         self.screen = Screen::Note;
-        self.links_open = false;
         self.query.clear();
     }
 
     fn parse(&self, path: &str, text: &str, line: Option<usize>) -> Note {
         let body = links::body(text);
         let skipped = text[..text.len() - body.len()].matches('\n').count();
-        let rewritten = links::rewrite(body);
-        let links = links::scan(body)
+        let links = links::find(body)
             .into_iter()
-            .map(|link| NoteLink {
-                path: links::resolve(&self.vault, path, &link.target),
-                label: link.label,
-                target: link.target,
+            .map(|(span, to)| NoteLink {
+                path: links::resolve(&self.vault, path, &to.target),
+                span,
+                to,
             })
             .collect();
         Note {
             path: path.to_string(),
             title: heading(body).unwrap_or_else(|| stem(path).to_string()),
-            source: rewritten.source,
-            marks: rewritten.marks,
+            source: body.to_owned(),
             links,
             error: None,
             line: line.map(|line| line.saturating_sub(skipped + 1)),
@@ -435,7 +442,6 @@ fn failed(path: &str, err: &std::io::Error) -> Note {
         path: path.to_string(),
         title: vault::name(path).to_string(),
         source: String::new(),
-        marks: Vec::new(),
         links: Vec::new(),
         error: Some(err.to_string()),
         line: None,
@@ -497,6 +503,21 @@ fn fence_char(line: &str) -> Option<char> {
         .into_iter()
         .find(|fence| line.starts_with(fence))
         .and_then(|fence| fence.chars().next())
+}
+
+fn steer(camera: Camera, key: &Key) -> Option<Camera> {
+    const PAN: f32 = 0.25;
+    let middle = (0.5, 0.5);
+    Some(match (key.typed(), key.name.as_str()) {
+        (Some("+" | "="), _) => camera.zoom_to(camera.zoom * Camera::STEP, middle),
+        (Some("-" | "_"), _) => camera.zoom_to(camera.zoom / Camera::STEP, middle),
+        (Some("0"), _) => Camera::HOME,
+        (None, "up") => camera.pan((0., -PAN)),
+        (None, "down") => camera.pan((0., PAN)),
+        (None, "left") => camera.pan((-PAN, 0.)),
+        (None, "right") => camera.pan((PAN, 0.)),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -755,8 +776,8 @@ mod tests {
         assert_eq!(note.error, None);
         assert_eq!(note.title, "Hello");
         assert!(!note.source.contains("title: x"));
-        assert_eq!(note.marks, ["[[Other]]"]);
         assert_eq!(note.links.len(), 1);
+        assert_eq!(&note.source[note.links[0].span.clone()], "[[Other]]");
         assert_eq!(note.links[0].path.as_deref(), Some("Other.md"));
     }
 
@@ -829,16 +850,5 @@ mod tests {
         assert_eq!(app.cell_w, DEFAULT_CELL_W);
         app.resize(100, Some(0.0));
         assert_eq!(app.cell_w, DEFAULT_CELL_W);
-    }
-
-    #[test]
-    fn toggle_links_reveals_top_only_when_opening() {
-        let mut app = app(&["a.md"]);
-        assert_eq!(app.update(Msg::ToggleLinks), Effect::Top);
-        assert!(app.links_open);
-        assert_eq!(app.update(Msg::ToggleLinks), Effect::Redraw);
-        app.update(Msg::ToggleLinks);
-        app.update(Msg::OpenNote("a.md".into()));
-        assert!(!app.links_open);
     }
 }

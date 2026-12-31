@@ -35,9 +35,11 @@ Keys in the terminal interface:
 |-----|--------|
 | Arrows, `j`/`k` | Move |
 | `PageUp`/`PageDown`, `g`/`G` | Scroll |
-| `Enter` | Open |
+| `Enter` | Open, or follow the picked link |
 | `h`, `Backspace` | Go back |
-| `l` | Show the note's links |
+| `l`, `L` | Pick the next or previous link in the note |
+| `v` | Show the graph of linked notes (arrows move, `Tab` switches between this note and all notes) |
+| `+`, `-`, `0` | Zoom the graph in or out, or fit it all again |
 | `/` | Search file names |
 | `?` | Search inside notes (words, with fuzzy matching) |
 | `Tab` | Switch between the two searches while typing |
@@ -45,7 +47,7 @@ Keys in the terminal interface:
 | `b` | Hide or show the file list |
 | `q` | Quit |
 
-The mouse works too (click to open, wheel to scroll).
+The mouse works too (click a file, a link or a note in the graph to open it, wheel to scroll). In the graph, the wheel zooms at the pointer and dragging moves the map.
 
 When you pipe or redirect output, `rbook` prints the note paths, or the note itself, as plain text: `rbook ~/notes | grep todo`, `rbook ~/notes index.md > copy.md`.
 
